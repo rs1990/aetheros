@@ -4,6 +4,8 @@ members = [
     "aether-core",
     "aether-usdf",
     "aether-cluster",
+    "aether-init",
+    "aether-cli",
 ]
 
 [workspace.package]

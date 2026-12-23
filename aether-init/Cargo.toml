@@ -1,0 +1,8 @@
+[package]
+name    = "aether-init"
+version.workspace = true
+edition.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+nix  = { version = "0.29", features = ["mount", "reboot", "signal", "process", "fs", "hostname", "kmod"] }

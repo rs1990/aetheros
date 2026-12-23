@@ -1,0 +1,11 @@
+[package]
+name    = "aether-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "aesh"
+path = "src/bin/aesh.rs"
+
+[dependencies]
+libc = "0.2"

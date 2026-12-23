@@ -1,0 +1,5 @@
+NAME="AetherOS"
+ID=aetheros
+ID_LIKE=debian
+PRETTY_NAME="AetherOS 0.1"
+VERSION_ID="0.1"

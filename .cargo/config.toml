@@ -1,0 +1,7 @@
+# OS binaries are static musl executables, cross-linked with the LLD that
+# ships in the Rust toolchain, so no external cross toolchain is needed.
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
