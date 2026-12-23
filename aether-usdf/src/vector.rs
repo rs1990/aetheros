@@ -1,168 +1,210 @@
-//! Semantic vector store — the core of the USDF.
+//! Semantic vector store: the core of the USDF.
 //!
-//! Architecture:
-//!   • Data is stored as fixed-dimension float32 embeddings.
-//!   • An HNSW-inspired approximate-nearest-neighbour index sits on top.
-//!   • Each vector lives in a `SemanticNamespace`; namespaces map to
-//!     logical "drives" in the VFS bridge.
-//!   • The store is backed by pages in the Weight-Cache memory region
-//!     (`RegionFlags::KV_CACHE`) so the scheduler keeps them hot.
+//! Data is stored as fixed-dimension f32 embeddings with an optional payload
+//! and string metadata. Each vector lives in a `SemanticNamespace`.
+//!
+//! Search is a brute-force cosine scan, which is adequate up to roughly 100k
+//! entries. An approximate index can replace it behind `VectorStore::query`.
 
-use hashbrown::HashMap;
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
-
-/// 64-bit stable identifier for a vector entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct VectorId(pub u64);
 
-/// Logical partition (think: separate index per "drive" or "mount point").
+/// Logical partition of the store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SemanticNamespace(pub u32);
 
 impl SemanticNamespace {
-    pub const SYSTEM:  Self = Self(0);
-    pub const USER:    Self = Self(1);
+    pub const SYSTEM: Self = Self(0);
+    pub const USER: Self = Self(1);
     pub const CLUSTER: Self = Self(2);
 }
 
-/// A single embedding entry.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SemanticVector {
-    pub id:        VectorId,
-    pub ns:        SemanticNamespace,
-    /// Embedding components (dimension fixed at index creation time).
+    pub id: VectorId,
+    pub ns: SemanticNamespace,
     pub embedding: Vec<f32>,
-    /// Optional raw bytes for the associated data payload.
-    /// `None` if the data is stored externally (e.g., a large file in cluster mem).
-    pub payload:   Option<Vec<u8>>,
-    /// Arbitrary string metadata (MIME type, origin path, timestamp, etc.).
-    pub meta:      HashMap<String, String>,
+    /// Raw bytes of the associated data, if stored inline.
+    pub payload: Option<Vec<u8>>,
+    /// Arbitrary metadata (MIME type, origin path, timestamp, ...).
+    pub meta: HashMap<String, String>,
 }
 
-impl SemanticVector {
-    /// Cosine similarity in [−1, 1].
-    pub fn cosine_similarity(&self, other: &[f32]) -> f32 {
-        assert_eq!(self.embedding.len(), other.len(), "dimension mismatch");
-        let dot: f32 = self.embedding.iter().zip(other).map(|(a, b)| a * b).sum();
-        let norm_a: f32 = self.embedding.iter().map(|x| x * x).sum::<f32>().sqrt();
-        let norm_b: f32 = other.iter().map(|x| x * x).sum::<f32>().sqrt();
-        if norm_a == 0.0 || norm_b == 0.0 { 0.0 } else { dot / (norm_a * norm_b) }
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum VectorError {
+    #[error("embedding has {got} dimensions, store expects {expected}")]
+    DimensionMismatch { expected: usize, got: usize },
+    #[error("embedding contains a non-finite value")]
+    NonFinite,
 }
 
-// ---------------------------------------------------------------------------
-// EmbeddingIndex — lightweight flat index (replace with HNSW for prod)
-// ---------------------------------------------------------------------------
-
-/// Approximate nearest-neighbour index over one namespace.
-///
-/// Current implementation: brute-force cosine scan.
-/// Drop-in replacement: HNSW layer that stores graph edges in the
-/// weight-cache region alongside the embeddings.
-pub struct EmbeddingIndex {
-    pub ns:        SemanticNamespace,
-    pub dim:       usize,
-    vectors:       Vec<(VectorId, Vec<f32>)>,
+fn norm(v: &[f32]) -> f32 {
+    v.iter().map(|x| x * x).sum::<f32>().sqrt()
 }
 
-impl EmbeddingIndex {
-    pub fn new(ns: SemanticNamespace, dim: usize) -> Self {
-        Self { ns, dim, vectors: Vec::new() }
-    }
-
-    pub fn insert(&mut self, id: VectorId, embedding: Vec<f32>) {
-        assert_eq!(embedding.len(), self.dim);
-        if let Some(pos) = self.vectors.iter().position(|(v, _)| *v == id) {
-            self.vectors[pos].1 = embedding;
-        } else {
-            self.vectors.push((id, embedding));
-        }
-    }
-
-    pub fn remove(&mut self, id: VectorId) {
-        self.vectors.retain(|(v, _)| *v != id);
-    }
-
-    /// Return up to `k` nearest neighbours by cosine similarity.
-    pub fn query(&self, query: &[f32], k: usize) -> Vec<(VectorId, f32)> {
-        assert_eq!(query.len(), self.dim);
-        let mut scores: Vec<(VectorId, f32)> = self
-            .vectors
-            .iter()
-            .map(|(id, emb)| {
-                let dot: f32 = emb.iter().zip(query).map(|(a, b)| a * b).sum();
-                let na: f32  = emb.iter().map(|x| x * x).sum::<f32>().sqrt();
-                let nb: f32  = query.iter().map(|x| x * x).sum::<f32>().sqrt();
-                let sim = if na == 0.0 || nb == 0.0 { 0.0 } else { dot / (na * nb) };
-                (*id, sim)
-            })
-            .collect();
-        scores.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(core::cmp::Ordering::Equal));
-        scores.truncate(k);
-        scores
-    }
-}
-
-// ---------------------------------------------------------------------------
-// VectorStore — the global USDF store
-// ---------------------------------------------------------------------------
-
-/// Central store: holds both the vector metadata and the embedding indices.
 pub struct VectorStore {
-    /// id → full SemanticVector (metadata + payload)
-    entries:  HashMap<VectorId, SemanticVector>,
-    /// namespace → ANN index
-    indices:  HashMap<SemanticNamespace, EmbeddingIndex>,
-    next_id:  u64,
-    pub dim:  usize,
+    entries: HashMap<VectorId, SemanticVector>,
+    next_id: u64,
+    dim: usize,
 }
 
 impl VectorStore {
     pub fn new(dim: usize) -> Self {
-        let mut indices = HashMap::new();
-        for ns in [SemanticNamespace::SYSTEM, SemanticNamespace::USER, SemanticNamespace::CLUSTER] {
-            indices.insert(ns, EmbeddingIndex::new(ns, dim));
-        }
-        Self { entries: HashMap::new(), indices, next_id: 1, dim }
+        Self { entries: HashMap::new(), next_id: 1, dim }
     }
 
-    /// Insert a new vector; returns its assigned `VectorId`.
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn check(&self, embedding: &[f32]) -> Result<(), VectorError> {
+        if embedding.len() != self.dim {
+            return Err(VectorError::DimensionMismatch {
+                expected: self.dim,
+                got: embedding.len(),
+            });
+        }
+        if embedding.iter().any(|x| !x.is_finite()) {
+            return Err(VectorError::NonFinite);
+        }
+        Ok(())
+    }
+
+    /// Insert a new vector and return its id.
     pub fn insert(
         &mut self,
-        ns:        SemanticNamespace,
+        ns: SemanticNamespace,
         embedding: Vec<f32>,
-        payload:   Option<Vec<u8>>,
-        meta:      HashMap<String, String>,
-    ) -> VectorId {
+        payload: Option<Vec<u8>>,
+        meta: HashMap<String, String>,
+    ) -> Result<VectorId, VectorError> {
+        self.check(&embedding)?;
         let id = VectorId(self.next_id);
         self.next_id += 1;
-        let idx = self.indices.entry(ns).or_insert_with(|| EmbeddingIndex::new(ns, self.dim));
-        idx.insert(id, embedding.clone());
         self.entries.insert(id, SemanticVector { id, ns, embedding, payload, meta });
-        id
+        Ok(id)
     }
 
     pub fn get(&self, id: VectorId) -> Option<&SemanticVector> {
         self.entries.get(&id)
     }
 
-    pub fn remove(&mut self, id: VectorId) {
-        if let Some(v) = self.entries.remove(&id) {
-            if let Some(idx) = self.indices.get_mut(&v.ns) {
-                idx.remove(id);
-            }
-        }
+    pub fn remove(&mut self, id: VectorId) -> Option<SemanticVector> {
+        self.entries.remove(&id)
     }
 
-    /// Semantic search across a namespace.
-    pub fn query(&self, ns: SemanticNamespace, query: &[f32], k: usize) -> Vec<(VectorId, f32)> {
-        self.indices.get(&ns).map_or(vec![], |idx| idx.query(query, k))
+    /// Up to `k` nearest vectors in `ns` by cosine similarity, best first.
+    /// Equal scores are ordered by id so results are deterministic.
+    pub fn query(
+        &self,
+        ns: SemanticNamespace,
+        query: &[f32],
+        k: usize,
+    ) -> Result<Vec<(VectorId, f32)>, VectorError> {
+        self.check(query)?;
+        let query_norm = norm(query);
+        let mut scores: Vec<(VectorId, f32)> = self
+            .entries
+            .values()
+            .filter(|v| v.ns == ns)
+            .map(|v| {
+                let dot: f32 = v.embedding.iter().zip(query).map(|(a, b)| a * b).sum();
+                let denom = norm(&v.embedding) * query_norm;
+                (v.id, if denom == 0.0 { 0.0 } else { dot / denom })
+            })
+            .collect();
+        scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        scores.truncate(k);
+        Ok(scores)
     }
 
-    pub fn len(&self) -> usize { self.entries.len() }
-    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NS: SemanticNamespace = SemanticNamespace::USER;
+
+    fn put(store: &mut VectorStore, ns: SemanticNamespace, e: [f32; 2]) -> VectorId {
+        store.insert(ns, e.to_vec(), None, HashMap::new()).unwrap()
+    }
+
+    #[test]
+    fn query_ranks_by_cosine_similarity() {
+        let mut s = VectorStore::new(2);
+        let east = put(&mut s, NS, [1.0, 0.0]);
+        let north = put(&mut s, NS, [0.0, 1.0]);
+        let north_east = put(&mut s, NS, [5.0, 5.0]); // magnitude must not matter
+        let hits = s.query(NS, &[1.0, 0.1], 3).unwrap();
+        let ids: Vec<VectorId> = hits.iter().map(|h| h.0).collect();
+        assert_eq!(ids, [east, north_east, north]);
+        assert!(hits[0].1 > 0.99);
+    }
+
+    #[test]
+    fn query_is_scoped_to_namespace_and_k() {
+        let mut s = VectorStore::new(2);
+        put(&mut s, SemanticNamespace::SYSTEM, [1.0, 0.0]);
+        let user = put(&mut s, NS, [1.0, 0.0]);
+        put(&mut s, NS, [0.0, 1.0]);
+        assert_eq!(s.query(NS, &[1.0, 0.0], 1).unwrap(), [(user, 1.0)]);
+        assert!(s.query(NS, &[1.0, 0.0], 0).unwrap().is_empty());
+        assert!(s.query(SemanticNamespace::CLUSTER, &[1.0, 0.0], 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn ties_are_ordered_by_id() {
+        let mut s = VectorStore::new(2);
+        let a = put(&mut s, NS, [1.0, 0.0]);
+        let b = put(&mut s, NS, [2.0, 0.0]);
+        let ids: Vec<VectorId> = s.query(NS, &[1.0, 0.0], 2).unwrap().iter().map(|h| h.0).collect();
+        assert_eq!(ids, [a, b]);
+    }
+
+    #[test]
+    fn bad_embeddings_are_errors_not_panics() {
+        let mut s = VectorStore::new(2);
+        assert_eq!(
+            s.insert(NS, vec![1.0], None, HashMap::new()),
+            Err(VectorError::DimensionMismatch { expected: 2, got: 1 })
+        );
+        assert_eq!(
+            s.insert(NS, vec![f32::NAN, 0.0], None, HashMap::new()),
+            Err(VectorError::NonFinite)
+        );
+        assert_eq!(
+            s.query(NS, &[1.0, 0.0, 0.0], 1),
+            Err(VectorError::DimensionMismatch { expected: 2, got: 3 })
+        );
+        assert!(s.is_empty());
+    }
+
+    #[test]
+    fn zero_vector_scores_zero() {
+        let mut s = VectorStore::new(2);
+        let z = put(&mut s, NS, [0.0, 0.0]);
+        assert_eq!(s.query(NS, &[1.0, 0.0], 1).unwrap(), [(z, 0.0)]);
+    }
+
+    #[test]
+    fn remove_drops_entry_from_results() {
+        let mut s = VectorStore::new(2);
+        let id = put(&mut s, NS, [1.0, 0.0]);
+        assert!(s.remove(id).is_some());
+        assert!(s.remove(id).is_none());
+        assert!(s.get(id).is_none());
+        assert!(s.query(NS, &[1.0, 0.0], 1).unwrap().is_empty());
+    }
 }

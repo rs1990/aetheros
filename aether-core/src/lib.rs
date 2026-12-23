@@ -1,26 +1,20 @@
-//! aether-core — no_std microkernel primitives for AetherOS.
+//! aether-core: shared primitives for AetherOS services.
 //!
-//! Provides the memory map, zero-copy IPC bus, neural-intent scheduler,
-//! and the foundational SystemAgent trait consumed by all Ring-0 agents.
+//! Agent identity, the priority scheduler used to order inference work, and
+//! the memory-pressure model used to decide when to shed load.
 
-#![no_std]
-#![deny(unsafe_op_in_unsafe_fn)]
-#![feature(allocator_api, const_option)]
-
-#[cfg(feature = "alloc")]
-extern crate alloc;
+#![forbid(unsafe_code)]
 
 pub mod agent;
-pub mod ipc;
-pub mod memory;
 pub mod memory_pressure;
 pub mod scheduler;
 
-pub use agent::{AgentCapability, AgentId, SystemAgent};
-pub use ipc::{AgentBus, BusError, BusMessage, MessagePayload};
-pub use memory::{MemoryRegion, PhysicalMemoryMap, RegionFlags, MEMORY_MAP};
+pub use agent::AgentId;
 pub use memory_pressure::{
     EvictionRegion, EvictionRequest, MemoryMonitor, MemorySnapshot, PressureCallback,
     PressureLevel, RegionWatermarks,
 };
-pub use scheduler::{NeuralIntentScheduler, SchedulerHandle, TaskDescriptor, TaskPriority};
+pub use scheduler::{
+    ComputeUnit, ComputeUnitKind, NeuralIntentScheduler, SchedulerHandle, TaskDescriptor,
+    TaskPriority,
+};
