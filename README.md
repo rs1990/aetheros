@@ -126,8 +126,19 @@ max_concurrent = 4                 # the rest wait: interactive first, backgroun
 provider = "lab"
 name = "qwen2.5-0.5b-instruct"
 
+[providers.claude]                 # Anthropic Messages API, translated both ways
+kind = "anthropic"
+base_url = "https://api.anthropic.com/v1"
+secret = "claude"
+
+[models.opus]
+provider = "claude"
+name = "claude-opus-5-6"
+input_cost = 4.0                   # USD per million tokens, for the cost metric
+output_cost = 20.0
+
 [aliases]
-default = ["small"]
+default = ["small", "opus"]        # first is used, the rest are fallbacks
 ```
 
 ```
@@ -140,6 +151,13 @@ aether model use default big small # switch; `small` becomes the fallback
 and other AI systems can use the machine as a model backend. Every request leaves one
 event with its model, queue wait, time to first byte, token counts, tokens per second and
 cost.
+
+Requests to an `anthropic` provider are translated: system prompts, tools and tool results,
+images, structured output (`json_schema`) and streaming carry over. `temperature`, `top_p`
+and `top_k` are dropped (that API no longer accepts them). `n` other than 1, `logprobs`,
+audio and `response_format: json_object` cannot be expressed; such a request skips that
+model and tries the next in the chain. The model's reasoning is not included in replies.
+This path is tested against a stand-in service only; it has not yet run against the real API.
 
 Tokens are created on the machine itself (`aether token create <label>`) and cannot be
 managed over the network. Only their hashes are stored. A token grants full control of the
@@ -191,7 +209,7 @@ to `/data` between runs.
 | M0 Workspace repaired, tested | Done |
 | M1 Boots to a console shell (QEMU, arm64 and amd64) | Done |
 | M2 Control plane, sandboxed agents, event bus | Done |
-| M3 Inference service, model aliases and switching | In progress: router, aliases, switching and metrics done; local model server, Anthropic provider and agent tool loop to do |
+| M3 Inference service, model aliases and switching | In progress: router, aliases, switching and metrics done; local model server and agent tool loop to do; Anthropic provider done against a stand-in, real-service check pending a key |
 | M4 Persistent semantic store | Planned |
 | M5 Interoperation with other AI systems (MCP, A2A) | Planned |
 | M6 SSH, phone web app, voice and image | Planned |

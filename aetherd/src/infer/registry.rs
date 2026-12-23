@@ -8,7 +8,8 @@
 //!
 //! ```toml
 //! [providers.lab]
-//! kind = "openai"                       # any OpenAI-compatible server
+//! kind = "openai"                       # any OpenAI-compatible server,
+//!                                       # or "anthropic" (base_url https://api.anthropic.com/v1)
 //! base_url = "http://10.0.0.5:8080/v1"
 //! secret = "lab"                        # optional: key in /data/secrets/providers/lab
 //! max_concurrent = 4
@@ -40,6 +41,8 @@ pub struct Registry {
 pub enum Kind {
     /// Speaks the OpenAI chat-completions protocol.
     Openai,
+    /// The Anthropic Messages API; requests and replies are translated.
+    Anthropic,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]

@@ -484,3 +484,209 @@ fn only_provider_side_failures_trigger_fallback() {
         assert!(!retryable(StatusCode::from_u16(code).unwrap()), "{code}");
     }
 }
+
+/// A fake Anthropic Messages endpoint. Records (headers, body) of each request.
+#[derive(Default)]
+struct FakeAnthropic {
+    fail_with: AtomicU64,
+    seen: Mutex<Vec<(axum::http::HeaderMap, Value)>>,
+}
+
+async fn fake_messages(
+    State(fake): State<Arc<FakeAnthropic>>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Response<Body> {
+    let request: Value = serde_json::from_slice(&body).unwrap();
+    fake.seen.lock().unwrap().push((headers, request.clone()));
+    let status = fake.fail_with.load(Ordering::SeqCst) as u16;
+    if status != 0 {
+        let body = json!({ "type": "error", "request_id": "req_1",
+            "error": { "type": "invalid_request_error", "message": "messages: bad shape" } });
+        return Response::builder().status(status).body(Body::from(body.to_string())).unwrap();
+    }
+    if request["stream"] == true {
+        let event = |v: Value| format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap());
+        let sse = vec![
+            event(
+                json!({ "type": "message_start", "message": { "id": "msg_s", "model": "claude-x",
+                "usage": { "input_tokens": 9, "output_tokens": 1 } } }),
+            ),
+            event(json!({ "type": "content_block_start", "index": 0,
+                "content_block": { "type": "text", "text": "" } })),
+            event(json!({ "type": "content_block_delta", "index": 0,
+                "delta": { "type": "text_delta", "text": "from " } })),
+            event(json!({ "type": "content_block_delta", "index": 0,
+                "delta": { "type": "text_delta", "text": "claude" } })),
+            event(json!({ "type": "message_delta", "delta": { "stop_reason": "end_turn" },
+                "usage": { "output_tokens": 4 } })),
+            event(json!({ "type": "message_stop" })),
+        ];
+        return Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(async_stream(sse))
+            .unwrap();
+    }
+    let body = json!({
+        "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-x",
+        "content": [{ "type": "text", "text": "from claude" }],
+        "stop_reason": "end_turn",
+        "usage": { "input_tokens": 9, "output_tokens": 4 },
+    });
+    Response::builder()
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+async fn start_fake_anthropic() -> (Arc<FakeAnthropic>, String) {
+    let fake = Arc::new(FakeAnthropic::default());
+    let app = Router::new().route("/v1/messages", post(fake_messages)).with_state(fake.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (fake, url)
+}
+
+/// Model `mc` on the Anthropic stand-in, `mo` on an OpenAI-compatible one.
+fn anthropic_and_openai(anthropic: &str, openai: &str, aliases: &str) -> String {
+    format!(
+        r#"
+        [providers.claude]
+        kind = "anthropic"
+        base_url = "{anthropic}"
+        secret = "claude-key"
+        [providers.other]
+        kind = "openai"
+        base_url = "{openai}"
+        [models.mc]
+        provider = "claude"
+        name = "claude-x"
+        input_cost = 4.0
+        output_cost = 20.0
+        [models.mo]
+        provider = "other"
+        name = "upstream-o"
+        [aliases]
+        {aliases}
+        "#
+    )
+}
+
+#[tokio::test]
+async fn anthropic_provider_is_translated_both_ways() {
+    let (claude, url) = start_fake_anthropic().await;
+    let (_other, other_url) = start_fake("o").await;
+    let rig = rig("anthropic", &anthropic_and_openai(&url, &other_url, "default = [\"mc\"]"));
+    rig.infer.set_secret("claude-key", "sk-test-value").unwrap();
+
+    let mut request = hello("default");
+    request["temperature"] = json!(0.3);
+    request["max_tokens"] = json!(64);
+    let (status, body) = ask(&rig.infer, TaskPriority::NpuInfer, request).await;
+    assert_eq!(status, 200, "{body}");
+    let reply: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply["object"], "chat.completion");
+    assert_eq!(reply["choices"][0]["message"]["content"], "from claude");
+    assert_eq!(reply["choices"][0]["finish_reason"], "stop");
+    assert_eq!(reply["usage"]["prompt_tokens"], 9);
+
+    {
+        let seen = claude.seen.lock().unwrap();
+        let (headers, sent) = &seen[0];
+        assert_eq!(headers["x-api-key"], "sk-test-value");
+        assert_eq!(headers["anthropic-version"], anthropic::VERSION);
+        assert!(headers.get("authorization").is_none());
+        assert_eq!(
+            sent,
+            &json!({ "model": "claude-x", "max_tokens": 64,
+                     "messages": [{ "role": "user", "content": [{ "type": "text", "text": "hi" }] }] })
+        );
+    }
+    let events = rig.bus.since(0, 10);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, "inference.completed");
+    let data = &events[0].data;
+    assert_eq!((&data["input_tokens"], &data["output_tokens"]), (&json!(9), &json!(4)));
+    let cost = data["cost_usd"].as_f64().unwrap();
+    assert!((cost - (9.0 * 4.0 + 4.0 * 20.0) / 1e6).abs() < 1e-12, "{cost}");
+    assert!(!events[0].data.to_string().contains("sk-test-value"));
+}
+
+#[tokio::test]
+async fn anthropic_stream_is_translated() {
+    let (claude, url) = start_fake_anthropic().await;
+    let (_other, other_url) = start_fake("o").await;
+    let rig =
+        rig("anthropic-stream", &anthropic_and_openai(&url, &other_url, "default = [\"mc\"]"));
+    rig.infer.set_secret("claude-key", "k").unwrap();
+
+    let mut request = hello("default");
+    request["stream"] = json!(true);
+    let (status, body) = ask(&rig.infer, TaskPriority::NpuInfer, request).await;
+    assert_eq!(status, 200);
+    let chunks: Vec<&str> = body.split("\n\n").filter(|c| !c.is_empty()).collect();
+    assert_eq!(*chunks.last().unwrap(), "data: [DONE]");
+    let text: String = chunks[..chunks.len() - 1]
+        .iter()
+        .map(|c| serde_json::from_str::<Value>(c.strip_prefix("data: ").unwrap()).unwrap())
+        .filter_map(|c| c["choices"][0]["delta"]["content"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(text, "from claude");
+    assert!(!body.contains("message_start"), "no provider events leak through");
+
+    let sent = &claude.seen.lock().unwrap()[0].1;
+    assert_eq!(sent["stream"], true);
+    assert!(sent.get("stream_options").is_none());
+    let events = rig.bus.since(0, 10);
+    assert_eq!(events[0].kind, "inference.completed");
+    assert_eq!(events[0].data["output_tokens"], 4);
+    assert_eq!(events[0].data["stream"], true);
+}
+
+#[tokio::test]
+async fn anthropic_errors_and_fallbacks() {
+    let (claude, url) = start_fake_anthropic().await;
+    let (other, other_url) = start_fake("o").await;
+    let rig = rig(
+        "anthropic-errors",
+        &anthropic_and_openai(&url, &other_url, "default = [\"mc\", \"mo\"]\nonly = [\"mc\"]"),
+    );
+    rig.infer.set_secret("claude-key", "k").unwrap();
+
+    // The provider's own 4xx comes back in the caller's format, even for a
+    // streaming request, and is not retried elsewhere.
+    claude.fail_with.store(400, Ordering::SeqCst);
+    let mut streaming = hello("default");
+    streaming["stream"] = json!(true);
+    let (status, body) = ask(&rig.infer, TaskPriority::NpuInfer, streaming).await;
+    assert_eq!(status, 400);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!({ "error": { "message": "messages: bad shape", "type": "invalid_request_error",
+                           "param": null, "code": null } })
+    );
+    assert_eq!(other.served.load(Ordering::SeqCst), 0);
+    assert_eq!(kinds(&rig.bus), ["inference.failed"]);
+
+    // Overloaded: the next model in the chain answers.
+    claude.fail_with.store(529, Ordering::SeqCst);
+    let (status, body) = ask(&rig.infer, TaskPriority::NpuInfer, hello("default")).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("from o"), "{body}");
+
+    // A request this provider cannot express never reaches it; the chain
+    // continues, and with no other model the caller gets a 400.
+    claude.fail_with.store(0, Ordering::SeqCst);
+    let sent_before = claude.seen.lock().unwrap().len();
+    let mut two = hello("default");
+    two["n"] = json!(2);
+    let (status, body) = ask(&rig.infer, TaskPriority::NpuInfer, two.clone()).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("from o"), "{body}");
+    two["model"] = json!("only");
+    let (status, message) = ask(&rig.infer, TaskPriority::NpuInfer, two).await;
+    assert_eq!(status, 400);
+    assert!(message.contains("`n` other than 1"), "{message}");
+    assert_eq!(claude.seen.lock().unwrap().len(), sent_before);
+}

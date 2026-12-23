@@ -75,7 +75,10 @@ Differences from the plan, and what is left for later milestones:
 - [x] Router for OpenAI-compatible providers (remote services, or a model server on the
       network), with a per-provider concurrency limit and a priority queue
       (interactive > agent > background, oldest first)
-- [ ] Router: Anthropic provider; managed local provider; per-agent allowlist and budget
+- [x] Router: Anthropic provider (raw HTTP, translation in `infer/anthropic.rs`; tested
+      against a stand-in service)
+- [ ] Anthropic provider checked against the real API (needs the user's key in the VM)
+- [ ] Router: managed local provider; per-agent allowlist and budget
 - [x] Model registry with aliases (any name; `default`, `fast`, `vision`, `embed` by
       convention). Callers name an alias, never a model, so one change retargets everyone
 - [x] Switching: `aether model ls|use <alias> <model>...|config <file>`; takes effect on the

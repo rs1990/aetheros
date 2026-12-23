@@ -12,6 +12,7 @@
 //! Each request ends with exactly one `inference.completed` or
 //! `inference.failed` event carrying its timings, token counts and cost.
 
+pub mod anthropic;
 pub mod gate;
 pub mod registry;
 
@@ -33,8 +34,9 @@ use hyper_util::rt::TokioExecutor;
 use serde_json::{json, Value};
 
 use crate::events::EventBus;
+use anthropic::StreamTranslator;
 use gate::{Gate, Permit};
-use registry::{Registry, Target};
+use registry::{Kind, Registry, Target};
 
 /// Largest request body accepted (images are sent inline as base64).
 pub const MAX_REQUEST_BYTES: usize = 32 << 20;
@@ -42,6 +44,8 @@ pub const MAX_REQUEST_BYTES: usize = 32 << 20;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
 /// End of the response kept to read the token counts from.
 const TAIL_BYTES: usize = 16 * 1024;
+/// Largest complete (non-streamed) reply held in memory for translation.
+const MAX_TRANSLATED_BYTES: usize = 32 << 20;
 const CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
 
 pub struct InferError {
@@ -216,7 +220,24 @@ impl Inference {
                 done: false,
             };
             request["model"] = Value::String(target.model.name.clone());
-            match self.send(&target, &request).await {
+            let outgoing = match target.provider.kind {
+                Kind::Openai => Ok(request.clone()),
+                Kind::Anthropic => anthropic::request(&request, &target.model.name),
+            };
+            let outgoing = match outgoing {
+                Ok(outgoing) => outgoing,
+                Err(reason) => {
+                    // This provider cannot express the request; another
+                    // model in the chain may.
+                    meter.fail(&reason);
+                    last_error = InferError::new(
+                        StatusCode::BAD_REQUEST,
+                        format!("model '{}': {reason}", target.model_id),
+                    );
+                    continue;
+                }
+            };
+            match self.send(&target, &outgoing).await {
                 Ok(response) if !retryable(response.status()) => {
                     return Ok(metered(response, meter, permit));
                 }
@@ -246,13 +267,20 @@ impl Inference {
         request: &Value,
     ) -> Result<Response<hyper::body::Incoming>, String> {
         let body = serde_json::to_vec(request).map_err(|e| format!("encode request: {e}"))?;
-        let mut builder = Request::post(format!("{}/chat/completions", target.provider.base_url))
+        let (path, key_header, key_prefix) = match target.provider.kind {
+            Kind::Openai => ("chat/completions", header::AUTHORIZATION, "Bearer "),
+            Kind::Anthropic => ("messages", header::HeaderName::from_static("x-api-key"), ""),
+        };
+        let mut builder = Request::post(format!("{}/{path}", target.provider.base_url))
             .header(header::CONTENT_TYPE, "application/json");
+        if target.provider.kind == Kind::Anthropic {
+            builder = builder.header("anthropic-version", anthropic::VERSION);
+        }
         if let Some(name) = &target.provider.secret {
-            let mut value = HeaderValue::from_str(&format!("Bearer {}", self.secret(name)?))
+            let mut value = HeaderValue::from_str(&format!("{key_prefix}{}", self.secret(name)?))
                 .map_err(|_| format!("key '{name}' contains invalid characters"))?;
             value.set_sensitive(true);
-            builder = builder.header(header::AUTHORIZATION, value);
+            builder = builder.header(key_header, value);
         }
         let outgoing = builder.body(Body::from(body)).map_err(|e| format!("build request: {e}"))?;
         match tokio::time::timeout(RESPONSE_TIMEOUT, self.client.request(outgoing)).await {
@@ -406,13 +434,52 @@ fn metered(
     for name in [header::CONNECTION, header::TRANSFER_ENCODING, header::CONTENT_LENGTH] {
         parts.headers.remove(name);
     }
-    Response::from_parts(parts, Body::new(Metered { inner: body, meter, _permit: permit }))
+    let translate = match meter.target.provider.kind {
+        Kind::Openai => Translate::No,
+        Kind::Anthropic if meter.stream && parts.status.is_success() => {
+            Translate::Stream(StreamTranslator::new(crate::events::now_ms() / 1000))
+        }
+        // Complete replies, and errors (never streamed), are translated whole.
+        Kind::Anthropic => Translate::Whole(Vec::new()),
+    };
+    Response::from_parts(
+        parts,
+        Body::new(Metered { inner: body, meter, translate, _permit: permit }),
+    )
+}
+
+/// How a provider's reply becomes the chat-completions format.
+enum Translate {
+    /// Already in that format.
+    No,
+    Stream(StreamTranslator),
+    /// Collected here, translated when it ends.
+    Whole(Vec<u8>),
+    /// The translated end of the reply has been sent.
+    Done,
 }
 
 struct Metered {
     inner: hyper::body::Incoming,
     meter: Meter,
+    translate: Translate,
     _permit: Permit,
+}
+
+/// A complete provider reply (or error) in the chat-completions format.
+fn translate_whole(reply: &[u8], status: u16) -> Vec<u8> {
+    let translated = if !(200..300).contains(&status) {
+        anthropic::error(reply, status)
+    } else {
+        match serde_json::from_slice::<Value>(reply) {
+            Ok(reply) => anthropic::response(&reply, crate::events::now_ms() / 1000),
+            Err(_) => json!({ "error": {
+                "message": "the provider's reply could not be read",
+                "type": "api_error", "param": null, "code": null,
+            }}),
+        }
+    };
+    translated.to_string().into_bytes()
 }
 
 impl HttpBody for Metered {
@@ -423,18 +490,47 @@ impl HttpBody for Metered {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
-        let polled = Pin::new(&mut self.inner).poll_frame(cx);
-        match &polled {
-            Poll::Ready(Some(Ok(frame))) => {
-                if let Some(data) = frame.data_ref() {
-                    self.meter.observe(data);
-                }
+        let this = &mut *self;
+        // Translation can consume a frame without producing one; keep
+        // reading until there is something to hand on.
+        loop {
+            if matches!(this.translate, Translate::Done) {
+                this.meter.finish(true);
+                return Poll::Ready(None);
             }
-            Poll::Ready(Some(Err(_))) => self.meter.finish(false),
-            Poll::Ready(None) => self.meter.finish(true),
-            Poll::Pending => {}
+            let out = match std::task::ready!(Pin::new(&mut this.inner).poll_frame(cx)) {
+                Some(Err(e)) => {
+                    this.meter.finish(false);
+                    return Poll::Ready(Some(Err(e)));
+                }
+                Some(Ok(frame)) => match (&mut this.translate, frame.data_ref()) {
+                    (Translate::No, data) => {
+                        if let Some(data) = data {
+                            this.meter.observe(data);
+                        }
+                        return Poll::Ready(Some(Ok(frame)));
+                    }
+                    (Translate::Stream(translator), Some(data)) => translator.feed(data),
+                    (Translate::Whole(reply), Some(data)) => {
+                        // Past the limit the reply is cut, fails to parse
+                        // and is reported as unreadable.
+                        let room = MAX_TRANSLATED_BYTES.saturating_sub(reply.len());
+                        reply.extend_from_slice(&data[..data.len().min(room)]);
+                        continue;
+                    }
+                    _ => continue, // trailers
+                },
+                None => match std::mem::replace(&mut this.translate, Translate::Done) {
+                    Translate::Stream(mut translator) => translator.end(),
+                    Translate::Whole(reply) => translate_whole(&reply, this.meter.status),
+                    Translate::No | Translate::Done => Vec::new(),
+                },
+            };
+            if !out.is_empty() {
+                this.meter.observe(&out);
+                return Poll::Ready(Some(Ok(Frame::data(Bytes::from(out)))));
+            }
         }
-        polled
     }
 }
 
