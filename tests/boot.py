@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Boot test: start the image in QEMU and drive it over the serial console.
 
-Passes when the system reaches AETHER READY, the shell answers a command,
-networking is configured, the data partition is persistent, and a requested
-power-off stops the machine cleanly.
+Passes when the system reaches AETHER READY, the shell answers commands,
+networking is configured, a file written to /data survives a reboot, and a
+requested power-off stops the machine cleanly.
 
     tests/boot.py <arm64|amd64> [disk image]
 """
@@ -17,6 +17,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BOOT_TIMEOUT = {"arm64": 120, "amd64": 600}  # amd64 is emulated on Apple Silicon
 STEP_TIMEOUT = 60
+READY = r"AETHER READY host=(\S+) boot=([\d.]+)s data=(\w+)\r"
 
 
 class Console:
@@ -64,7 +65,7 @@ def main():
     console = Console(argv)
     started = time.monotonic()
     try:
-        ready = console.expect(r"AETHER READY host=(\S+) boot=([\d.]+)s data=(\w+)\r", BOOT_TIMEOUT[arch])
+        ready = console.expect(READY, BOOT_TIMEOUT[arch])
         wall = time.monotonic() - started
         host, kernel_boot, data = ready.groups()
         assert data == "persistent", f"/data is {data}, expected persistent"
@@ -90,6 +91,25 @@ def main():
         console.expect(r"aether> ", STEP_TIMEOUT)
         console.send("nonsense")
         console.expect(r"unknown command 'nonsense'", STEP_TIMEOUT)
+
+        # Write to /data, reboot, and read it back. The expected strings are
+        # computed by the guest shell so that the echo of the typed command
+        # can never satisfy the match.
+        console.expect(r"aether> ", STEP_TIMEOUT)
+        console.send("sh")
+        console.send("echo persisted-$((6*7)) > /data/boot-test && sync && echo wrote-$((40+2))")
+        console.expect(r"wrote-42\r", STEP_TIMEOUT)
+        console.send("exit")
+        console.expect(r"aether> ", STEP_TIMEOUT)
+        console.send("reboot")
+        console.expect(r"shutting down", STEP_TIMEOUT)
+        again = console.expect(READY, BOOT_TIMEOUT[arch])
+        assert again.group(3) == "persistent", "/data not persistent after reboot"
+        console.expect(r"aether> ", STEP_TIMEOUT)
+        console.send("sh")
+        console.send("cat /data/boot-test")
+        console.expect(r"persisted-42\r", STEP_TIMEOUT)
+        console.send("exit")
 
         console.expect(r"aether> ", STEP_TIMEOUT)
         console.send("poweroff")

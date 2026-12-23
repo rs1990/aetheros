@@ -3,7 +3,7 @@
 An operating system for running AI agents: Linux kernel underneath, AetherOS as the
 entire userspace on top.
 
-> **Status: early.** The image boots to a console shell in QEMU. Agents, inference, the
+> **Status: early.** The image boots to a console shell in QEMU (arm64 and amd64). Agents, inference, the
 > semantic store, phone control and clustering are planned and tracked in
 > [tasks/todo.md](tasks/todo.md). See [Project status](#project-status).
 
@@ -91,7 +91,7 @@ to `/data` between runs.
 | Milestone | State |
 |---|---|
 | M0 Workspace repaired, tested | Done |
-| M1 Boots to a console shell | In progress |
+| M1 Boots to a console shell (QEMU, arm64 and amd64) | Done |
 | M2 Control plane and sandboxed agents | Planned |
 | M3 Inference service (local and remote) | Planned |
 | M4 Persistent semantic store | Planned |

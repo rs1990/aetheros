@@ -58,4 +58,4 @@ exec "$QEMU" "${MACHINE[@]}" -accel "$ACCEL" -smp 2 -m "$MEM" \
     -netdev "user,id=net,hostfwd=tcp:127.0.0.1:$PORT_SSH-:22,hostfwd=tcp:127.0.0.1:$PORT_API-:8443" \
     -device virtio-net-pci,netdev=net \
     -device virtio-rng-pci \
-    -display none -serial stdio -monitor none -no-reboot
+    -display none -serial stdio -monitor none

@@ -15,11 +15,16 @@ Foundation: Linux kernel + AetherOS userspace (own PID 1). Target: QEMU, then x8
 - [x] Done: `cargo test --workspace` and `cargo clippy --workspace -- -D warnings` pass
 
 ## M1. Boot to a prompt
-- [ ] `image/Dockerfile.builder`, `image/build-image.sh` (arm64, amd64)
-- [ ] `aether-init` (PID 1): mounts, modules, network, reaping, supervision, shutdown
-- [ ] Minimal `aesh` on tty1 + serial
-- [ ] `make run`, `tests/boot.sh`
-- [ ] Done: `tests/boot.sh` passes on arm64 and amd64, boot time reported
+- [x] `image/Dockerfile.builder`, `image/build-image.sh` (arm64, amd64)
+- [x] `aether-init` (PID 1): mounts, modules, network, reaping, supervision, shutdown
+- [x] Minimal `aesh` on tty1 + serial
+- [x] `make run`, `tests/boot.py` (boot, shell, DHCP, reboot, /data persistence, power-off)
+- [x] Done: `tests/boot.py` passes on arm64 and amd64, boot time reported
+
+Measured 2026-12-23 (QEMU on Apple Silicon): arm64 with hardware acceleration reaches READY
+2.3-3.3 s after kernel start with 73-85 MiB RAM in use; amd64 passes under emulation (75 s,
+not representative). Image 429 MB (arm64) / 443 MB (amd64), of which 256 MB is the empty
+data partition.
 
 ## M2. aetherd and sandboxed agents
 - [ ] aetherd: Unix socket + HTTPS/WebSocket API, token auth, state in `/data`
