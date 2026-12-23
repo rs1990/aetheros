@@ -2,6 +2,24 @@
 
 Foundation: Linux kernel + AetherOS userspace (own PID 1). Target: QEMU, then x86_64 UEFI.
 
+This list follows the approved plan
+(`~/.claude/plans/zazzy-chasing-valiant-of-51bdbb8b-05e7-4368-b0d0-64a6a7fdfc51.md`). Every
+item of the plan's M0-M7 is here; requirements added later are placed around them, which
+shifts the numbering:
+
+| Approved plan | This list |
+|---|---|
+| M0 Repair the workspace | M0 (done) |
+| M1 Boot to a prompt | M1 (done) |
+| M2 aetherd and sandboxed agents | M2, plus the event bus |
+| M3 Inference service | M3, plus model aliases and switching |
+| M4 Persistent semantic store | M4 |
+| (added) Interoperation with other AI systems | M5 |
+| M5 Interaction: shell, SSH, phone, voice, image | M6 |
+| (added) Dashboard: performance, evals, live agent view | M7 |
+| M6 Cluster | M8, expanded for distributed operation |
+| M7 Real hardware and efficiency | M9 |
+
 ## M0. Repair the workspace
 - [x] Build on stable: drop `#![feature]`, import `Box`, add `rust-toolchain.toml`
 - [x] Retire `aether-hal`, `aether-agents`, `rdma.rs`, `memory.rs` map; prune unused deps
@@ -27,7 +45,7 @@ not representative). Image 429 MB (arm64) / 443 MB (amd64), of which 256 MB is t
 data partition.
 
 ## M2. aetherd and sandboxed agents
-- [ ] aetherd: Unix-socket API, state in `/data` (network listener moves to M6)
+- [ ] aetherd: Unix-socket and HTTPS/WebSocket API, token auth, structured logs, state in `/data`
 - [ ] Sandbox: namespaces, cgroup v2, seccomp, landlock, manifest
 - [ ] Event bus: every agent start/stop, message, tool call and inference emits one structured
       event (ids, parent id, timestamps, sizes). Bounded in-memory ring plus append-only log on
@@ -72,7 +90,7 @@ data partition.
       a tool on an external MCP server; an A2A task round-trips; an unauthorised peer is refused
 
 ## M6. Interaction
-- [ ] HTTPS/WebSocket listener, token auth, QR pairing
+- [ ] QR pairing for the phone (URL, TLS certificate fingerprint, one-time token)
 - [ ] `aesh` natural language via operator agent
 - [ ] SSH (key-only)
 - [ ] Web app shell (phone and desktop): chat, agents, logs, store, status, model picker
