@@ -6,6 +6,7 @@ use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use nix::mount::{umount2, MntFlags, MsFlags};
 use nix::sys::reboot::{reboot, set_cad_enabled, RebootMode};
@@ -17,6 +18,8 @@ use crate::sys::{find_partition, mount_fs, Result};
 
 const DATA_LABEL: &str = "aether-data";
 const SHELL: &str = "/usr/bin/aesh";
+const CONTROL_PLANE: &str = "/usr/sbin/aetherd";
+const CONTROL_DIR: &str = "/run/aether";
 const DHCP_SCRIPT: &str = "/etc/aether/udhcpc.sh";
 
 pub fn run() -> Result<()> {
@@ -53,6 +56,7 @@ pub fn run() -> Result<()> {
             ],
         ));
     }
+    start_control_plane(&mut supervisor);
     log!(
         "AETHER READY host={hostname} boot={:.2}s data={}",
         crate::log::uptime(),
@@ -174,6 +178,26 @@ fn collect_modaliases(dir: &Path, out: &mut BTreeSet<String>) {
 /// Mount the persistent data partition. Falls back to a tmpfs so the system
 /// still comes up (without persistence) when the partition is missing or
 /// damaged. Returns whether `/data` is persistent.
+/// Start aetherd and wait until its local socket accepts commands, so that
+/// the console never offers a prompt whose agent commands would fail.
+fn start_control_plane(supervisor: &mut Supervisor) {
+    if let Err(e) = fs::create_dir_all(CONTROL_DIR) {
+        log!("create {CONTROL_DIR}: {e}");
+    }
+    let log_file = format!("{CONTROL_DIR}/aetherd.log");
+    supervisor.start(Service::new("aetherd", &[CONTROL_PLANE]).log_to(&log_file));
+    let socket = Path::new(CONTROL_DIR).join("aetherd.sock");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !socket.exists() {
+        if Instant::now() >= deadline {
+            log!("WARNING: control plane not ready; see {log_file}");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    log!("control plane ready");
+}
+
 fn mount_data() -> bool {
     let flags = MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOATIME;
     let persistent = match find_partition(DATA_LABEL) {

@@ -6,6 +6,7 @@ members = [
     "aether-cluster",
     "aether-init",
     "aether-cli",
+    "aetherd",
 ]
 
 [workspace.package]

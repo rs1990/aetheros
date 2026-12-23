@@ -3,6 +3,8 @@
 #   make run              boot it in QEMU, serial console on this terminal
 #   make test             unit tests, lint, and boot test
 #   make test-boot        boot test only
+#   make test-agents      control plane and sandbox test only
+# Needs: rustup, zig and cargo-zigbuild, docker, qemu.
 ARCH ?= arm64
 
 TRIPLE_arm64 := aarch64-unknown-linux-musl
@@ -14,12 +16,14 @@ endif
 
 BUILD := build/$(ARCH)
 IMAGE := $(BUILD)/out/aether-$(ARCH).img
-BINS  := aether-init aesh
+BINS  := aether-init aesh aether aetherd
+# aetherd's TLS library contains C and assembly; zig cross-compiles it.
+PKGS  := -p aether-init -p aether-cli -p aetherd
 
-.PHONY: bins image run test test-unit test-boot clean
+.PHONY: bins image run test test-unit test-boot test-agents clean
 
 bins:
-	cargo build --release --locked --target $(TRIPLE) -p aether-init -p aether-cli
+	cargo zigbuild --release --locked --target $(TRIPLE) $(PKGS)
 	mkdir -p $(BUILD)/bins
 	cp $(addprefix target/$(TRIPLE)/release/,$(BINS)) $(BUILD)/bins/
 
@@ -35,13 +39,16 @@ run:
 test-unit:
 	cargo fmt --all --check
 	cargo clippy --workspace --all-targets --locked -- -D warnings
-	cargo clippy --locked --target $(TRIPLE) -p aether-init -p aether-cli -- -D warnings
+	cargo-zigbuild clippy --locked --target $(TRIPLE) $(PKGS) -- -D warnings
 	cargo test --workspace --locked
 
 test-boot:
 	python3 tests/boot.py $(ARCH) $(IMAGE)
 
-test: test-unit test-boot
+test-agents:
+	python3 tests/agents.py $(ARCH) $(IMAGE)
+
+test: test-unit test-boot test-agents
 
 clean:
 	cargo clean

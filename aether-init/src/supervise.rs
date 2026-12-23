@@ -23,6 +23,8 @@ pub struct Service {
     /// Terminal to run on as session leader (a console shell), if any.
     pub tty: Option<String>,
     pub env: Vec<(String, String)>,
+    /// File that receives the service's output, if not a terminal.
+    pub log: Option<String>,
     pid: Option<Pid>,
     started_at: Instant,
     restart_at: Option<Instant>,
@@ -36,6 +38,7 @@ impl Service {
             argv: argv.iter().map(|s| (*s).to_owned()).collect(),
             tty: None,
             env: Vec::new(),
+            log: None,
             pid: None,
             started_at: Instant::now(),
             restart_at: None,
@@ -45,6 +48,11 @@ impl Service {
 
     pub fn on_tty(mut self, tty: &str) -> Self {
         self.tty = Some(format!("/dev/{tty}"));
+        self
+    }
+
+    pub fn log_to(mut self, path: &str) -> Self {
+        self.log = Some(path.to_owned());
         self
     }
 
@@ -61,6 +69,7 @@ impl Service {
             .env("HOME", "/root")
             .envs(self.env.iter().map(|(k, v)| (k, v)));
         let tty = self.tty.as_ref().map(|t| CString::new(t.as_str()).expect("no NUL in tty path"));
+        let log = self.log.as_ref().map(|l| CString::new(l.as_str()).expect("no NUL in log path"));
         // SAFETY: the closure runs between fork and exec and only makes
         // async-signal-safe libc calls on data prepared before the fork.
         unsafe {
@@ -81,6 +90,18 @@ impl Service {
                     for std_fd in 0..=2 {
                         libc::dup2(fd, std_fd);
                     }
+                    if fd > 2 {
+                        libc::close(fd);
+                    }
+                }
+                if let Some(log) = &log {
+                    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND;
+                    let fd = libc::open(log.as_ptr(), flags, 0o600 as libc::c_uint);
+                    if fd < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    libc::dup2(fd, 1);
+                    libc::dup2(fd, 2);
                     if fd > 2 {
                         libc::close(fd);
                     }

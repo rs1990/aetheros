@@ -3,9 +3,10 @@
 An operating system for running AI agents: Linux kernel underneath, AetherOS as the
 entire userspace on top.
 
-> **Status: early.** The image boots to a console shell in QEMU (arm64 and amd64). Agents, inference, the
-> semantic store, phone control and clustering are planned and tracked in
-> [tasks/todo.md](tasks/todo.md). See [Project status](#project-status).
+> **Status: early.** The image boots in QEMU (arm64 and amd64) and runs sandboxed agents
+> under a control plane with a local and a remote API. Inference, the semantic store, phone
+> control and clustering are planned and tracked in [tasks/todo.md](tasks/todo.md). See
+> [Project status](#project-status).
 
 ## What it is
 
@@ -50,30 +51,89 @@ Boot sequence: UEFI firmware loads the unified kernel image (kernel, initramfs a
 line in one file). `aether-init` runs first from the initramfs, loads storage drivers, finds
 the root partition by GPT name and switches into it. It then runs again from the real root:
 mounts system filesystems, loads drivers for the hardware present, mounts `/data`, starts
-DHCP and a shell on each console, and supervises everything until shutdown.
+DHCP, the control plane and a shell on each console, and supervises everything until
+shutdown.
+
+## Agents
+
+An agent is described by a manifest and started with `aether agent run <file>`:
+
+```toml
+name = "researcher"
+exec = ["/usr/bin/my-agent", "--task", "summarise"]
+
+[limits]
+memory_mb = 256        # hard limit; the agent is killed if it exceeds it
+cpu_percent = 100      # of one core
+pids = 64
+tmp_mb = 64            # size of its private /tmp
+
+[network]
+allow = ["api.example.com:443", "*.example.org:443"]
+
+[env]
+MODE = "fast"
+```
+
+Anything not granted is denied. Each agent runs with:
+
+| Layer | Effect |
+|---|---|
+| cgroup v2 | Memory, CPU and process-count limits; no swap; the whole agent is killed as one |
+| Namespaces | Its own mount, process, network, IPC and hostname view |
+| Filesystem | A private root: `/usr` and `/etc` read-only, its own `/work` (persistent) and `/tmp`; nothing else exists |
+| Network | Loopback only. The single way out is a proxy in `aetherd` that connects only to destinations the manifest allows (`HTTP_PROXY` and `HTTPS_PROXY` are set) |
+| Identity | A dedicated unprivileged user per agent, no capabilities, `no_new_privs` |
+| Landlock | Kernel-enforced path rules, independent of the mount table |
+| seccomp | System calls that could widen the sandbox (mount, namespaces, tracing, modules, BPF and others) are refused |
+
+Everything that happens (agent started, exited, out of memory, network allowed or denied)
+is one event on a single ordered stream, kept in memory and appended to
+`/data/events/events.jsonl`.
+
+### API
+
+`aetherd` serves the same HTTP API in two places: a Unix socket at
+`/run/aether/aetherd.sock` (root only, used by `aether` and `aesh`) and HTTPS on port 8443
+(self-signed certificate, bearer token required).
+
+| Route | |
+|---|---|
+| `GET /v1/status` | Version, uptime, memory, agent and event counts, certificate fingerprint |
+| `GET /v1/agents`, `POST /v1/agents` | List agents; start one (body: manifest) |
+| `GET /v1/agents/{name}`, `DELETE /v1/agents/{name}` | Inspect; stop |
+| `GET /v1/agents/{name}/logs` | Recent output |
+| `GET /v1/events?after=SEQ&limit=N` | Events after a sequence number |
+| `GET /v1/events/stream?after=SEQ` | WebSocket: history, then live events |
+
+Tokens are created on the machine itself (`aether token create <label>`) and cannot be
+managed over the network. Only their hashes are stored. A token grants full control of the
+machine's agents.
 
 ## Repository
 
 | Path | What |
 |---|---|
 | `aether-init/` | PID 1 (both boot stages, supervision, shutdown) |
-| `aether-cli/` | `aesh`, the console shell |
+| `aetherd/` | Control plane: API, agent supervisor and sandbox, egress proxy, event bus |
+| `aether-cli/` | `aesh`, the console shell, and `aether`, the control-plane client |
 | `aether-core/` | Priority scheduler, memory-pressure model, agent identity |
 | `aether-usdf/` | Vector store, path trie, retention scoring |
 | `aether-cluster/` | Gossip membership state machine |
 | `image/` | Image build (Dockerfile, assembly script, root overlay) and QEMU launcher |
-| `tests/` | Boot test |
+| `tests/` | Boot test; control-plane and sandbox test |
 | `tasks/todo.md` | Milestone checklist |
 
 ## Building and running
 
 Requirements on the build machine: Rust (the pinned toolchain installs itself through
-`rustup`), Docker, QEMU, Python 3.
+`rustup`), Zig and `cargo-zigbuild` (cross-compile the TLS library's C code), Docker, QEMU,
+Python 3.
 
 ```bash
 make image            # build build/arm64/out/aether-arm64.img
 make run              # boot it in QEMU; the serial console is this terminal
-make test             # unit tests, lint, boot test
+make test             # unit tests, lint, boot test, control-plane and sandbox test
 
 make image ARCH=amd64 # x86_64 image for UEFI PCs
 ```
@@ -81,7 +141,10 @@ make image ARCH=amd64 # x86_64 image for UEFI PCs
 `ARCH` defaults to `arm64`, which runs with hardware acceleration on Apple Silicon. `amd64`
 is the target for real PCs and runs emulated (slowly) on an ARM host.
 
-Inside the shell: `status`, `net`, `sh` (rescue shell), `reboot`, `poweroff`, `help`.
+Inside the shell: `status`, `net`, `agent run|ls|show|logs|stop`, `events`,
+`token create|ls|revoke`, `sh` (rescue shell), `reboot`, `poweroff`, `help`.
+
+The API is forwarded to `https://127.0.0.1:41051` on the host.
 
 The QEMU disk is a throwaway snapshot by default; set `AETHER_PERSIST=1` to keep changes
 to `/data` between runs.
@@ -92,7 +155,7 @@ to `/data` between runs.
 |---|---|
 | M0 Workspace repaired, tested | Done |
 | M1 Boots to a console shell (QEMU, arm64 and amd64) | Done |
-| M2 Control plane, sandboxed agents, event bus | Planned |
+| M2 Control plane, sandboxed agents, event bus | Done |
 | M3 Inference service, model aliases and switching | Planned |
 | M4 Persistent semantic store | Planned |
 | M5 Interoperation with other AI systems (MCP, A2A) | Planned |
@@ -105,6 +168,10 @@ Known limits today:
 
 - The console shell has no login. Anyone with console access has full control.
 - Only QEMU has been booted; no physical machine has been tested.
+- Agents can read the system's `/usr` and `/etc` and most of `/proc`. Nothing secret lives
+  there today; narrowing it is part of hardening.
+- The system-call filter is a list of refused calls, not a list of permitted ones.
+- An API token is all-or-nothing; there are no per-token permissions yet.
 - No firmware blobs are included, so Wi-Fi and some GPUs will not work on real hardware yet.
 
 ## History

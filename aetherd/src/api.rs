@@ -1,0 +1,292 @@
+//! HTTP API. The same routes are served on the local Unix socket (trusted
+//! by file permission) and on the TLS listener (bearer token required).
+//!
+//!   GET    /v1/status
+//!   GET    /v1/agents
+//!   POST   /v1/agents            body: manifest (TOML)
+//!   GET    /v1/agents/{name}
+//!   DELETE /v1/agents/{name}     stop the agent
+//!   GET    /v1/agents/{name}/logs?bytes=N
+//!   GET    /v1/events?after=SEQ&limit=N
+//!   GET    /v1/events/stream?after=SEQ      WebSocket, one event per message
+//!
+//! Local socket only:
+//!   GET    /v1/tokens
+//!   POST   /v1/tokens            body: {"label": "..."}
+//!   DELETE /v1/tokens/{label}
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::sync::broadcast::error::RecvError;
+
+use crate::agents::{AgentError, Agents};
+use crate::auth::Auth;
+use crate::events::EventBus;
+use crate::manifest::Manifest;
+
+/// Most events returned by one `/v1/events` call.
+const MAX_EVENT_PAGE: usize = 1000;
+/// Most log bytes returned by one logs call.
+const MAX_LOG_BYTES: u64 = 1 << 20;
+
+#[derive(Clone)]
+pub struct App {
+    pub agents: Arc<Agents>,
+    pub bus: Arc<EventBus>,
+    pub auth: Arc<Auth>,
+    pub started: Instant,
+    pub tls_fingerprint: Arc<str>,
+}
+
+fn common_routes() -> Router<App> {
+    Router::new()
+        .route("/v1/status", get(status))
+        .route("/v1/agents", get(list_agents).post(run_agent))
+        .route("/v1/agents/{name}", get(get_agent).delete(stop_agent))
+        .route("/v1/agents/{name}/logs", get(agent_logs))
+        .route("/v1/events", get(events))
+        .route("/v1/events/stream", get(event_stream))
+}
+
+/// Routes for the local Unix socket: everything, no token.
+pub fn local_router(app: App) -> Router {
+    common_routes()
+        .route("/v1/tokens", get(list_tokens).post(create_token))
+        .route("/v1/tokens/{label}", delete(revoke_token))
+        .with_state(app)
+}
+
+/// Routes for the network listener: a valid bearer token on every request,
+/// and no token management.
+pub fn remote_router(app: App) -> Router {
+    common_routes()
+        .layer(middleware::from_fn_with_state(app.clone(), require_token))
+        .with_state(app)
+}
+
+fn error(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": message.into() }))).into_response()
+}
+
+impl IntoResponse for AgentError {
+    fn into_response(self) -> Response {
+        match self {
+            AgentError::Invalid(m) => error(StatusCode::BAD_REQUEST, m),
+            AgentError::Conflict(m) => error(StatusCode::CONFLICT, m),
+            AgentError::NotFound => error(StatusCode::NOT_FOUND, "no such agent"),
+            AgentError::Failed(m) => error(StatusCode::INTERNAL_SERVER_ERROR, m),
+        }
+    }
+}
+
+/// The token from `Authorization: Bearer`, or, for the WebSocket route only
+/// (browsers cannot set headers on WebSocket requests), from `?token=`.
+fn presented_token(req: &Request) -> Option<String> {
+    let from_header = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::to_owned);
+    if from_header.is_some() || req.uri().path() != "/v1/events/stream" {
+        return from_header;
+    }
+    req.uri()
+        .query()?
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == "token")
+        .map(|(_, value)| value.to_owned())
+}
+
+async fn require_token(State(app): State<App>, req: Request, next: Next) -> Response {
+    match presented_token(&req) {
+        Some(token) if app.auth.verify(&token) => next.run(req).await,
+        _ => error(StatusCode::UNAUTHORIZED, "a valid bearer token is required"),
+    }
+}
+
+/// Resident memory of this process in kB, from `/proc/self/status`.
+fn own_rss_kb() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .and_then(|v| v.split_ascii_whitespace().next()?.parse().ok())
+        .unwrap_or(0)
+}
+
+async fn status(State(app): State<App>) -> Json<Value> {
+    let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "hostname": hostname.trim(),
+        "uptime_s": app.started.elapsed().as_secs(),
+        "rss_kb": own_rss_kb(),
+        "agents": { "known": app.agents.list().len(), "running": app.agents.running_count() },
+        "events": {
+            "last_seq": app.bus.last_seq(),
+            "oldest_seq": app.bus.oldest_seq(),
+            "dropped_log_lines": app.bus.dropped_log_lines(),
+        },
+        "tls_fingerprint_sha256": &*app.tls_fingerprint,
+    }))
+}
+
+async fn list_agents(State(app): State<App>) -> Json<Value> {
+    Json(json!({ "agents": app.agents.list() }))
+}
+
+async fn run_agent(State(app): State<App>, body: String) -> Response {
+    let manifest = match Manifest::parse(&body) {
+        Ok(m) => m,
+        Err(e) => return error(StatusCode::BAD_REQUEST, format!("manifest: {e}")),
+    };
+    match app.agents.run(manifest).await {
+        Ok(info) => (StatusCode::CREATED, Json(info)).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn get_agent(State(app): State<App>, Path(name): Path<String>) -> Response {
+    match app.agents.get(&name) {
+        Some(info) => Json(info).into_response(),
+        None => AgentError::NotFound.into_response(),
+    }
+}
+
+async fn stop_agent(State(app): State<App>, Path(name): Path<String>) -> Response {
+    match app.agents.stop(&name).await {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct LogQuery {
+    bytes: Option<u64>,
+}
+
+async fn agent_logs(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    Query(query): Query<LogQuery>,
+) -> Response {
+    let bytes = query.bytes.unwrap_or(64 * 1024).min(MAX_LOG_BYTES);
+    match app.agents.logs(&name, bytes) {
+        Ok(log) => ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], log).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct EventQuery {
+    after: Option<u64>,
+    limit: Option<usize>,
+}
+
+async fn events(State(app): State<App>, Query(query): Query<EventQuery>) -> Json<Value> {
+    let limit = query.limit.unwrap_or(100).min(MAX_EVENT_PAGE);
+    let events = app.bus.since(query.after.unwrap_or(0), limit);
+    Json(json!({
+        "events": events.iter().map(|e| &**e).collect::<Vec<_>>(),
+        "last_seq": app.bus.last_seq(),
+        "oldest_seq": app.bus.oldest_seq(),
+    }))
+}
+
+async fn event_stream(
+    State(app): State<App>,
+    Query(query): Query<EventQuery>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    upgrade.on_upgrade(move |socket| stream_events(socket, app, query.after))
+}
+
+/// Send history after `after` (if given), then live events, in order and
+/// without duplicates. A subscriber too slow to keep up is told how many
+/// events it missed and can re-read them from `/v1/events`.
+async fn stream_events(mut socket: WebSocket, app: App, after: Option<u64>) {
+    // Subscribe before reading history so nothing falls in between.
+    let mut live = app.bus.subscribe();
+    let mut sent = after.unwrap_or_else(|| app.bus.last_seq());
+    loop {
+        let page = app.bus.since(sent, MAX_EVENT_PAGE);
+        if page.is_empty() {
+            break;
+        }
+        for event in page {
+            sent = event.seq;
+            let Ok(text) = serde_json::to_string(&*event) else { continue };
+            if socket.send(Message::Text(text.into())).await.is_err() {
+                return;
+            }
+        }
+    }
+    loop {
+        tokio::select! {
+            received = live.recv() => match received {
+                Ok(event) if event.seq > sent => {
+                    sent = event.seq;
+                    let Ok(text) = serde_json::to_string(&*event) else { continue };
+                    if socket.send(Message::Text(text.into())).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(_) => {} // already sent as history
+                Err(RecvError::Lagged(missed)) => {
+                    let note = json!({ "lagged": missed, "resume_after": sent }).to_string();
+                    if socket.send(Message::Text(note.into())).await.is_err() {
+                        return;
+                    }
+                }
+                Err(RecvError::Closed) => return,
+            },
+            incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
+                Some(Ok(_)) => {} // clients have nothing to say on this stream
+            },
+        }
+    }
+}
+
+async fn list_tokens(State(app): State<App>) -> Json<Value> {
+    Json(json!({ "tokens": app.auth.list() }))
+}
+
+#[derive(Deserialize)]
+struct NewToken {
+    label: String,
+}
+
+async fn create_token(State(app): State<App>, Json(body): Json<NewToken>) -> Response {
+    match app.auth.create(&body.label) {
+        Ok(token) => {
+            app.bus.emit("token.created", None, json!({ "label": body.label }));
+            (StatusCode::CREATED, Json(json!({ "label": body.label, "token": token })))
+                .into_response()
+        }
+        Err(e) => error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn revoke_token(State(app): State<App>, Path(label): Path<String>) -> Response {
+    match app.auth.revoke(&label) {
+        Ok(true) => {
+            app.bus.emit("token.revoked", None, json!({ "label": label }));
+            Json(json!({ "revoked": label })).into_response()
+        }
+        Ok(false) => error(StatusCode::NOT_FOUND, "no such token"),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}

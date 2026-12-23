@@ -1,7 +1,7 @@
 //! aesh: the AetherOS console shell.
 //!
-//! Built-in commands only for now; agent and natural-language commands
-//! arrive with the control plane.
+//! Built-in commands for the machine itself; agent, event and token
+//! commands are passed to the `aether` control-plane client.
 
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -9,7 +9,10 @@ use std::process::Command;
 
 const HELP: &str = "\
 commands:
-  status     host, kernel, uptime, memory
+  status     host, kernel, uptime, memory, control plane
+  agent      run <manifest> | ls | show <name> | logs <name> | stop <name>
+  events     recent events (--after SEQ, --limit N)
+  token      create <label> | ls | revoke <label>
   net        network addresses
   sh         rescue shell (exit to return)
   reboot     restart the machine
@@ -31,17 +34,29 @@ fn main() {
         match line.trim() {
             "" => {}
             "help" | "?" => println!("{HELP}"),
-            "status" => print!("{}", status()),
+            "status" => {
+                print!("{}", status());
+                run(CLIENT, &["status"]);
+            }
             "net" => run("ip", &["-color=never", "-brief", "address"]),
             "sh" => run("/bin/bash", &[]),
             // PID 1 treats SIGTERM as reboot and SIGUSR2 as power-off.
             "reboot" => signal_init(libc::SIGTERM),
             "poweroff" => signal_init(libc::SIGUSR2),
             "exit" | "logout" => return,
-            other => println!("unknown command '{other}' (type 'help')"),
+            other => {
+                let words: Vec<&str> = other.split_ascii_whitespace().collect();
+                match words[0] {
+                    "agent" | "events" | "token" => run(CLIENT, &words),
+                    _ => println!("unknown command '{other}' (type 'help')"),
+                }
+            }
         }
     }
 }
+
+/// The control-plane client.
+const CLIENT: &str = "/usr/bin/aether";
 
 fn run(program: &str, args: &[&str]) {
     if let Err(e) = Command::new(program).args(args).status() {

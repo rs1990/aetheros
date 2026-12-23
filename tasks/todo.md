@@ -45,14 +45,29 @@ not representative). Image 429 MB (arm64) / 443 MB (amd64), of which 256 MB is t
 data partition.
 
 ## M2. aetherd and sandboxed agents
-- [ ] aetherd: Unix-socket and HTTPS/WebSocket API, token auth, structured logs, state in `/data`
-- [ ] Sandbox: namespaces, cgroup v2, seccomp, landlock, manifest
-- [ ] Event bus: every agent start/stop, message, tool call and inference emits one structured
+- [x] aetherd: Unix-socket and HTTPS/WebSocket API, token auth, structured logs, state in `/data`
+- [x] Sandbox: namespaces, cgroup v2, seccomp, landlock, manifest
+- [x] Event bus: every agent start/stop, message, tool call and inference emits one structured
       event (ids, parent id, timestamps, sizes). Bounded in-memory ring plus append-only log on
       `/data`. This is the single source for the dashboard, evals and the agent graph
-- [ ] `aether` CLI: `agent run|ls|logs|stop`, `status`, `events`
-- [ ] Done: isolation, memory-limit and network-deny end-to-end test passes; events for the
-      test run can be read back in order
+- [x] `aether` CLI: `agent run|ls|logs|stop`, `status`, `events`
+- [x] Done: isolation, memory-limit and network-deny end-to-end test passes; events for the
+      test run can be read back in order (`tests/agents.py`)
+
+Measured 2026-12-23 (arm64, QEMU with hardware acceleration): agent spawn 18-29 ms from
+request to the program running (target under 100 ms); aetherd 3-5 MB resident; 76 MiB RAM in
+use at idle; kernel start to READY 0.9 s; image 431 MB.
+
+Differences from the plan, and what is left for later milestones:
+- Agents get a dedicated unprivileged user each instead of a user namespace. Same effect
+  for file ownership, and it lets seccomp refuse user namespaces outright, which removes
+  the kernel attack surface they open.
+- Events so far: system, agent lifecycle, network decisions, tokens. Message, tool-call and
+  inference events arrive with the features that produce them (M3, M5).
+- The manifest covers exec, limits, network and env. Tool, store-namespace and model grants
+  arrive with M3 and M4.
+- Hardening left for M9: mask `/proc`, give agents a minimal `/etc`, seccomp allow-list,
+  per-token permissions, rate limit on failed tokens.
 
 ## M3. Inference service and model switching
 - [ ] `llama-server` in image, managed by aetherd

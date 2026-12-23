@@ -49,6 +49,8 @@ depmod -b "$ROOT" "$KVER"
 cp -a /overlay/. "$ROOT/"
 install -m 0755 /bins/aether-init "$ROOT/usr/sbin/aether-init"
 install -m 0755 /bins/aesh "$ROOT/usr/bin/aesh"
+install -m 0755 /bins/aether "$ROOT/usr/bin/aether"
+install -m 0755 /bins/aetherd "$ROOT/usr/sbin/aetherd"
 chmod 0755 "$ROOT/etc/aether/udhcpc.sh"
 mkdir -p "$ROOT/data"
 # The root is read-only; files that change at runtime live in /run.
