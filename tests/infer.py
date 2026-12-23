@@ -10,6 +10,8 @@ this machine, proves through the real HTTPS API and CLI:
   * `aether model use` retargets the alias for the next request;
   * every request leaves one event with model, timings, tokens and cost;
   * provider keys are stored root-only and never appear in events;
+  * a sandboxed agent reaches models only as its manifest allows: named
+    models, an override, and a token budget;
   * the configuration survives a restart of the control plane.
 
     tests/infer.py <arm64|amd64> [disk image]
@@ -188,6 +190,47 @@ def main():
         assert KEY not in json.dumps(https("/v1/inference", token)[1])
         # Keys cannot be set or read over the network.
         assert https("/v1/inference/secrets/pa", token, method="PUT", body="x")[0] in (404, 405)
+
+        # Agents reach models through their sandbox proxy, within their manifest.
+        # (busybox wget turns POST into GET behind a proxy, so the request
+        # is written out by hand.)
+        def post(model):
+            body = json.dumps({"model": model, "messages": [{"role": "user", "content": "hi"}]})
+            head = (
+                "POST http://aether/v1/chat/completions HTTP/1.1\\r\\nHost: aether\\r\\n"
+                f"Content-Type: application/json\\r\\nContent-Length: {len(body)}\\r\\n\\r\\n"
+            )
+            return f"printf '{head}%s' '{body}' | busybox nc 127.0.0.1 3128; echo;"
+
+        script = post("default") * 3 + post("alpha")
+        script += "busybox wget -q -T 20 -O - http://aether/v1/models 2>&1; echo; env | grep -c aether/v1"
+        allowed = '[models]\nallow = ["beta"]\ntoken_budget = 20\n[models.map]\ndefault = "beta"\n'
+        sh.ok(f"aether agent run {sh.manifest('thinker', script, allowed)}")
+        info = sh.wait_exit("thinker")
+        out = sh.ok("aether agent logs thinker")
+        # Two answers (13 tokens each) fit a budget of 20 only until it is
+        # used up; `default` was overridden to beta; alpha is not allowed.
+        assert out.count("from beta") == 2, out
+        assert out.count("HTTP/1.1 200 OK") == 2, out
+        assert out.count("HTTP/1.1 429") == 1 and "token budget used up (26 of 20)" in out, out
+        assert out.count("HTTP/1.1 403") == 1 and "may not use model 'alpha'" in out, out
+        assert '"id":"beta"' in out and '"id":"default"' in out and '"id":"alpha"' not in out, out
+        assert out.rstrip().endswith("2"), out  # AETHER_MODEL_URL and OPENAI_BASE_URL
+        assert (info["tokens_used"], info["token_budget"]) == (26, 20), info
+
+        # An agent whose manifest names no models has no model access.
+        sh.ok(f"aether agent run {sh.manifest('mute', post('default'))}")
+        sh.wait_exit("mute")
+        mute = sh.ok("aether agent logs mute")
+        assert "HTTP/1.1 403" in mute and "no model access" in mute and "from" not in mute, mute
+
+        events = sh.json_lines("aether events --limit 1000")
+        by_agent = [(e["kind"], e["data"].get("model")) for e in events
+                    if e.get("agent") == "thinker" and e["kind"].startswith("inference.")]
+        assert by_agent == [
+            ("inference.completed", "beta"), ("inference.completed", "beta"),
+            ("inference.denied", None), ("inference.denied", None),
+        ], by_agent
 
         # The configuration survives a restart of the control plane.
         sh.ok("kill $(pidof aetherd)")

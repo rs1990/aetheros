@@ -71,11 +71,25 @@ tmp_mb = 64            # size of its private /tmp
 [network]
 allow = ["api.example.com:443", "*.example.org:443"]
 
+[models]
+allow = ["default"]    # aliases or models it may use; none listed = no model access
+token_budget = 200000  # input + output tokens for one run; 0 = no limit
+[models.map]
+default = "fast"       # optional: what this agent gets when it asks for `default`
+                       # (the target must be in `allow`)
+
 [env]
 MODE = "fast"
 ```
 
-Anything not granted is denied. Each agent runs with:
+Anything not granted is denied.
+
+Inside its sandbox an agent reaches the machine's models at `http://aether/v1`
+(`POST /v1/chat/completions`, `GET /v1/models`; OpenAI format) through its proxy. The
+address is also in `AETHER_MODEL_URL` and `OPENAI_BASE_URL`. No key is needed and none is
+visible to the agent: provider keys stay in the control plane. Requests count against
+the agent's budget when they finish, so requests running at the same time can overshoot
+it once. `aether agent show` reports `tokens_used`. Each agent runs with:
 
 | Layer | Effect |
 |---|---|

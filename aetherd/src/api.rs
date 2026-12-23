@@ -305,7 +305,7 @@ async fn chat(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Respon
             )
         }
     };
-    match app.infer.chat(Caller { agent: None, priority }, body).await {
+    match app.infer.chat(Caller { agent: None, priority, access: None }, body).await {
         Ok(response) => response.into_response(),
         Err(e) => openai_error(e.status, e.message),
     }

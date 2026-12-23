@@ -103,10 +103,6 @@ async fn serve() -> Result<(), String> {
         events::EventBus::with_log(&data_dir.join("events"))
             .map_err(|e| format!("event log: {e}"))?,
     );
-    let agents = Arc::new(
-        agents::Agents::new(bus.clone(), data_dir.join("agents"), run_dir.join("sandbox"))
-            .map_err(|e| format!("agent supervisor: {e}"))?,
-    );
     let auth = Arc::new(
         auth::Auth::load(secrets.join("tokens.json")).map_err(|e| format!("load tokens: {e}"))?,
     );
@@ -124,6 +120,15 @@ async fn serve() -> Result<(), String> {
         },
     )?;
     let app_infer = Arc::new(infer);
+    let agents = Arc::new(
+        agents::Agents::new(
+            bus.clone(),
+            app_infer.clone(),
+            data_dir.join("agents"),
+            run_dir.join("sandbox"),
+        )
+        .map_err(|e| format!("agent supervisor: {e}"))?,
+    );
     let app = api::App {
         infer: app_infer.clone(),
         agents: agents.clone(),

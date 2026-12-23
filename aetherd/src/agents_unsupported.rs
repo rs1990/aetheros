@@ -26,7 +26,12 @@ pub struct AgentInfo {
 pub struct Agents;
 
 impl Agents {
-    pub fn new(_: Arc<EventBus>, _: PathBuf, _: PathBuf) -> std::io::Result<Self> {
+    pub fn new(
+        _: Arc<EventBus>,
+        _: Arc<crate::infer::Inference>,
+        _: PathBuf,
+        _: PathBuf,
+    ) -> std::io::Result<Self> {
         Ok(Self)
     }
 

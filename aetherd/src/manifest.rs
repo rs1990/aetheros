@@ -34,6 +34,8 @@ pub struct Manifest {
     #[serde(default)]
     pub network: Network,
     #[serde(default)]
+    pub models: Models,
+    #[serde(default)]
     pub env: BTreeMap<String, String>,
 }
 
@@ -59,6 +61,18 @@ impl Default for Limits {
 pub struct Network {
     /// `host:port` or `*.domain:port`. The port defaults to 443.
     pub allow: Vec<String>,
+}
+
+/// Which models the agent may use, through `http://aether/v1` in its sandbox.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Models {
+    /// Aliases or models the agent may use. Empty: no model access.
+    pub allow: Vec<String>,
+    /// Tokens (input plus output) the agent may use in one run; 0 means no limit.
+    pub token_budget: u64,
+    /// Name the agent asks for -> alias or model it gets instead.
+    pub map: BTreeMap<String, String>,
 }
 
 impl Manifest {
@@ -96,6 +110,20 @@ impl Manifest {
             if !key_ok || value.contains('\0') {
                 return Err(format!("env: invalid variable '{key}'"));
             }
+        }
+        let m = &self.models;
+        let name_ok = |n: &String| {
+            (1..=64).contains(&n.len())
+                && n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        };
+        if m.allow.len() > 32 || m.map.len() > 32 {
+            return Err("models: at most 32 entries".into());
+        }
+        if !m.allow.iter().chain(m.map.keys()).chain(m.map.values()).all(name_ok) {
+            return Err("models: invalid model or alias name".into());
+        }
+        if let Some(target) = m.map.values().find(|target| !m.allow.contains(target)) {
+            return Err(format!("models.map: '{target}' is not in models.allow"));
         }
         self.host_rules().map(|_| ())
     }
@@ -291,5 +319,32 @@ mod tests {
         assert_eq!(split_host_port("host:99999", 443), None);
         assert_eq!(split_host_port("", 443), None);
         assert_eq!(split_host_port("[::1]x", 443), None);
+    }
+
+    #[test]
+    fn models_section() {
+        let base = "name = \"a\"\nexec = [\"/bin/true\"]\n";
+        assert_eq!(
+            Manifest::parse(base).unwrap().models,
+            Models::default(),
+            "no access by default"
+        );
+        let text = format!(
+            "{base}[models]\nallow = [\"default\", \"fast\"]\ntoken_budget = 5000\n\
+             [models.map]\ndefault = \"fast\"\n"
+        );
+        let models = Manifest::parse(&text).unwrap().models;
+        assert_eq!(models.allow, ["default", "fast"]);
+        assert_eq!(models.token_budget, 5000);
+        assert_eq!(models.map["default"], "fast");
+        for bad in [
+            "[models]\nallow = [\"a b\"]",
+            "[models]\nallow = [\"\"]",
+            "[models]\nallow = [\"x\"]\n[models.map]\ndefault = \"y\"",
+            "[models]\nallow = [\"x\"]\ntoken_budget = -1",
+            "[models]\nallow = [\"x\"]\nextra = 1",
+        ] {
+            assert!(Manifest::parse(&format!("{base}{bad}")).is_err(), "{bad}");
+        }
     }
 }

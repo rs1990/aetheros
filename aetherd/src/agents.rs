@@ -23,6 +23,7 @@ use tokio::time::timeout;
 
 use crate::cgroup::{self, Stats};
 use crate::events::{now_ms, EventBus};
+use crate::infer::{Access, Inference};
 use crate::manifest::{Limits, Manifest};
 use crate::proxy;
 use crate::sandbox;
@@ -59,6 +60,9 @@ pub struct AgentInfo {
     pub spawn_ms: u64,
     pub limits: Limits,
     pub stats: Stats,
+    /// Tokens used through the model endpoint in this run, and the limit (0: none).
+    pub tokens_used: u64,
+    pub token_budget: u64,
 }
 
 struct Entry {
@@ -73,6 +77,8 @@ struct Entry {
     exit: Option<(Option<i32>, &'static str)>,
     final_stats: Stats,
     proxy: Option<JoinHandle<()>>,
+    /// Model permissions and use for this run.
+    access: Arc<Access>,
 }
 
 impl Entry {
@@ -94,6 +100,8 @@ impl Entry {
             spawn_ms: self.spawn_ms,
             limits: self.manifest.limits,
             stats: if self.running { cgroup::stats(name) } else { self.final_stats },
+            tokens_used: self.access.spent.load(std::sync::atomic::Ordering::Relaxed),
+            token_budget: self.access.budget,
         }
     }
 }
@@ -101,6 +109,7 @@ impl Entry {
 pub struct Agents {
     entries: Mutex<HashMap<String, Entry>>,
     bus: Arc<EventBus>,
+    infer: Arc<Inference>,
     /// Persistent per-agent directories.
     data_dir: PathBuf,
     /// Mount points for sandbox roots.
@@ -111,13 +120,19 @@ pub struct Agents {
 }
 
 impl Agents {
-    pub fn new(bus: Arc<EventBus>, data_dir: PathBuf, run_dir: PathBuf) -> std::io::Result<Self> {
+    pub fn new(
+        bus: Arc<EventBus>,
+        infer: Arc<Inference>,
+        data_dir: PathBuf,
+        run_dir: PathBuf,
+    ) -> std::io::Result<Self> {
         fs::create_dir_all(&data_dir)?;
         fs::create_dir_all(&run_dir)?;
         cgroup::init()?;
         Ok(Self {
             entries: Mutex::new(HashMap::new()),
             bus,
+            infer,
             data_dir,
             run_dir,
             launch: tokio::sync::Mutex::new(()),
@@ -149,6 +164,12 @@ impl Agents {
         let requested = Instant::now();
         let name = manifest.name.clone();
         let rules = manifest.host_rules().map_err(AgentError::Invalid)?;
+        let access = Arc::new(Access {
+            allow: manifest.models.allow.clone(),
+            map: manifest.models.map.clone(),
+            budget: manifest.models.token_budget,
+            spent: Default::default(),
+        });
         {
             let mut entries = self.entries();
             if entries.get(&name).is_some_and(|e| e.running || e.starting) {
@@ -169,6 +190,7 @@ impl Agents {
                     exit: None,
                     final_stats: Stats::default(),
                     proxy: None,
+                    access: access.clone(),
                 },
             );
         }
@@ -192,7 +214,11 @@ impl Agents {
         let spawn_ms = requested.elapsed().as_millis() as u64;
         let pid = child.id();
         tokio::spawn(pump(output, LogSink::new(self.log_dir(&name))));
-        let proxy = tokio::spawn(proxy::serve(listener, rules, self.bus.clone(), name.clone()));
+        // Without allowed models the agent has no way to the router at all.
+        let models = (!access.allow.is_empty())
+            .then(|| Arc::new(proxy::ModelAccess { infer: self.infer.clone(), access }));
+        let proxy =
+            tokio::spawn(proxy::serve(listener, rules, self.bus.clone(), name.clone(), models));
 
         let info = {
             let mut entries = self.entries();
@@ -209,7 +235,9 @@ impl Agents {
             "agent.started",
             Some(&name),
             json!({ "pid": pid, "uid": uid, "spawn_ms": spawn_ms, "limits": manifest.limits,
-                    "exec": manifest.exec, "network_allow": manifest.network.allow }),
+                    "exec": manifest.exec, "network_allow": manifest.network.allow,
+                    "models_allow": manifest.models.allow,
+                    "token_budget": manifest.models.token_budget }),
         );
 
         let agents = self.clone();
@@ -259,6 +287,12 @@ impl Agents {
         for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
             env.insert(key.into(), proxy_url.clone());
         }
+        // The machine's model endpoint, reached through the proxy. The
+        // OpenAI-style names let existing clients work unchanged.
+        let model_url = format!("http://{}/v1", proxy::MODEL_HOST);
+        env.insert("AETHER_MODEL_URL".into(), model_url.clone());
+        env.entry("OPENAI_BASE_URL".into()).or_insert(model_url);
+        env.entry("OPENAI_API_KEY".into()).or_insert_with(|| "not-needed".into());
         env.insert("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into());
         env.insert("HOME".into(), "/work".into());
         env.insert("TMPDIR".into(), "/tmp".into());

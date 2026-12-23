@@ -8,18 +8,35 @@
 //! keep in step with the manifest.
 //!
 //! Supports `CONNECT host:port` (for TLS) and plain absolute-URI requests.
+//!
+//! One destination never leaves the machine: `http://aether/v1/...` is the
+//! model endpoint, answered here by the inference router under the agent's
+//! own model permissions and token budget.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::json;
+use aether_core::scheduler::TaskPriority;
+use axum::body::Bytes;
+use http_body::Body as _;
+use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 use crate::events::EventBus;
+use crate::infer::{Access, Caller, Inference, MAX_REQUEST_BYTES};
 use crate::manifest::{allows, split_host_port, HostRule};
+
+/// Host name of the machine's own model endpoint, as agents see it.
+pub const MODEL_HOST: &str = "aether";
+
+/// An agent's way to the inference router.
+pub struct ModelAccess {
+    pub infer: Arc<Inference>,
+    pub access: Arc<Access>,
+}
 
 /// Port the proxy listens on inside every agent's namespace.
 pub const PORT: u16 = 3128;
@@ -84,7 +101,13 @@ pub fn parse_head(head: &[u8]) -> Result<Target, &'static str> {
 }
 
 /// Serve proxy requests for one agent until the task is aborted.
-pub async fn serve(listener: TcpListener, rules: Vec<HostRule>, bus: Arc<EventBus>, agent: String) {
+pub async fn serve(
+    listener: TcpListener,
+    rules: Vec<HostRule>,
+    bus: Arc<EventBus>,
+    agent: String,
+    models: Option<Arc<ModelAccess>>,
+) {
     let rules = Arc::new(rules);
     let agent = Arc::new(agent);
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -98,9 +121,10 @@ pub async fn serve(listener: TcpListener, rules: Vec<HostRule>, bus: Arc<EventBu
             continue; // over the per-agent connection limit: drop it
         };
         let (rules, bus, agent) = (rules.clone(), bus.clone(), agent.clone());
+        let models = models.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            let _ = handle(client, &rules, &bus, &agent).await;
+            let _ = handle(client, &rules, &bus, &agent, models.as_deref()).await;
         });
     }
 }
@@ -110,6 +134,7 @@ async fn handle(
     rules: &[HostRule],
     bus: &EventBus,
     agent: &str,
+    models: Option<&ModelAccess>,
 ) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(1024);
     let head_end = loop {
@@ -128,6 +153,9 @@ async fn handle(
         Ok(t) => t,
         Err(why) => return respond(&mut client, "400 Bad Request", why).await,
     };
+    if !target.tunnel && target.host == MODEL_HOST && target.port == 80 {
+        return serve_model(client, &target.head, &buf[head_end..], models, agent).await;
+    }
     let dest = json!({ "host": target.host, "port": target.port });
     if !allows(rules, &target.host, target.port) {
         bus.emit("net.denied", Some(agent), dest);
@@ -151,6 +179,120 @@ async fn handle(
     upstream.write_all(&buf[head_end..]).await?;
     tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
     Ok(())
+}
+
+/// Answer a request to the model endpoint. `head` is the rewritten request
+/// head; `already` is what was read of the body along with it.
+async fn serve_model(
+    mut client: TcpStream,
+    head: &[u8],
+    already: &[u8],
+    models: Option<&ModelAccess>,
+    agent: &str,
+) -> std::io::Result<()> {
+    let text = std::str::from_utf8(head).unwrap_or_default();
+    let mut lines = text.split("\r\n");
+    let mut request_line = lines.next().unwrap_or_default().split(' ');
+    let (method, path) = (request_line.next().unwrap_or(""), request_line.next().unwrap_or(""));
+    let header = |name: &str| {
+        lines
+            .clone()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(n, _)| n.trim().eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim())
+    };
+    let Some(models) = models else {
+        let why = "this agent has no model access (set [models] allow in its manifest)";
+        return respond_json(&mut client, "403 Forbidden", why).await;
+    };
+    match (method, path) {
+        ("GET", "/v1/models") => {
+            let data: Vec<Value> = models
+                .access
+                .allow
+                .iter()
+                .chain(models.access.map.keys())
+                .map(|id| json!({ "id": id, "object": "model", "owned_by": "aether" }))
+                .collect();
+            let body = json!({ "object": "list", "data": data }).to_string();
+            write_json(&mut client, "200 OK", &body).await
+        }
+        ("POST", "/v1/chat/completions") => {
+            let length = header("content-length").and_then(|v| v.parse::<usize>().ok());
+            let Some(length) = length.filter(|_| header("transfer-encoding").is_none()) else {
+                return respond_json(&mut client, "411 Length Required", "send a Content-Length")
+                    .await;
+            };
+            if length > MAX_REQUEST_BYTES {
+                return respond_json(&mut client, "413 Payload Too Large", "request is too large")
+                    .await;
+            }
+            let mut body = already[..already.len().min(length)].to_vec();
+            while body.len() < length {
+                match timeout(IO_TIMEOUT, client.read_buf(&mut body)).await {
+                    Ok(Ok(n)) if n > 0 => {}
+                    _ => return Ok(()), // closed or stalled mid-request
+                }
+            }
+            body.truncate(length);
+            // Agents cannot claim interactive priority; they can step back.
+            let priority = match header("x-aether-priority") {
+                Some("background") => TaskPriority::Background,
+                _ => TaskPriority::NpuInfer,
+            };
+            let caller = Caller {
+                agent: Some(agent.to_owned()),
+                priority,
+                access: Some(models.access.clone()),
+            };
+            match models.infer.chat(caller, Bytes::from(body)).await {
+                Ok(response) => {
+                    let kind = response
+                        .headers()
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("application/json");
+                    // No length: the reply ends when the connection closes,
+                    // which also carries a stream of unknown size.
+                    let head = format!(
+                        "HTTP/1.1 {}\r\nContent-Type: {kind}\r\nConnection: close\r\n\r\n",
+                        response.status()
+                    );
+                    client.write_all(head.as_bytes()).await?;
+                    let mut body = response.into_body();
+                    while let Some(frame) =
+                        std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx))
+                            .await
+                    {
+                        let Ok(frame) = frame else { break };
+                        if let Some(data) = frame.data_ref() {
+                            client.write_all(data).await?;
+                        }
+                    }
+                    client.shutdown().await
+                }
+                Err(error) => {
+                    respond_json(&mut client, &error.status.to_string(), &error.message).await
+                }
+            }
+        }
+        _ => respond_json(&mut client, "404 Not Found", "no such model endpoint").await,
+    }
+}
+
+/// An error in the shape model clients expect.
+async fn respond_json(client: &mut TcpStream, status: &str, message: &str) -> std::io::Result<()> {
+    let kind = if status.starts_with('4') { "invalid_request_error" } else { "api_error" };
+    let body = json!({ "error": { "message": message, "type": kind } }).to_string();
+    write_json(client, status, &body).await
+}
+
+async fn write_json(client: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
+    let msg = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    client.write_all(msg.as_bytes()).await
 }
 
 async fn respond(client: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
@@ -241,7 +383,7 @@ mod tests {
         let proxy_addr = listener.local_addr().unwrap();
         let bus = Arc::new(EventBus::in_memory());
         let rules = vec![HostRule::parse(&format!("127.0.0.1:{up_port}")).unwrap()];
-        tokio::spawn(serve(listener, rules, bus.clone(), "tester".into()));
+        tokio::spawn(serve(listener, rules, bus.clone(), "tester".into(), None));
 
         async fn roundtrip(addr: std::net::SocketAddr, request: String) -> String {
             let mut c = TcpStream::connect(addr).await.unwrap();

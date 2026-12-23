@@ -87,7 +87,8 @@ Differences from the plan, and what is left for later milestones:
       against a stand-in service)
 - [ ] Anthropic provider checked against the real API (needs the user's key in the VM)
 - [x] Router: managed local provider (`kind = "local"`)
-- [ ] Router: per-agent allowlist and budget
+- [x] Router: per-agent allowlist and token budget (`[models]` in the manifest), reached
+      from the sandbox at `http://aether/v1` through the agent proxy
 - [x] Model registry with aliases (any name; `default`, `fast`, `vision`, `embed` by
       convention). Callers name an alias, never a model, so one change retargets everyone
 - [x] Switching: `aether model ls|use <alias> <model>...|config <file>`; takes effect on the
@@ -95,7 +96,7 @@ Differences from the plan, and what is left for later milestones:
       fallback chain when a model is down, overloaded or rate-limited
 - [x] Switching: `aether model pull <url> [name] [sha256]`; new local model loaded before
       the old one is released
-- [ ] Switching: per-agent override
+- [x] Switching: per-agent override (`[models.map]`)
 - [x] Per-request metrics on the event bus: queue wait, time to first byte, tokens/s,
       input/output tokens, cost, model, provider, node, priority
 - [x] Inbound OpenAI-compatible endpoint (`POST /v1/chat/completions`, `GET /v1/models`) so

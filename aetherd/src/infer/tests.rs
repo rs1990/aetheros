@@ -167,7 +167,7 @@ fn two_providers(a: &str, b: &str, extra: &str) -> String {
 }
 
 fn caller(priority: TaskPriority) -> Caller {
-    Caller { agent: Some("tester".into()), priority }
+    Caller { agent: Some("tester".into()), priority, access: None }
 }
 
 /// Send a request and return (status, body text) once the body has ended.
@@ -940,4 +940,172 @@ async fn speed_of_a_complete_reply_counts_the_time_it_took_to_generate() {
     let rate = rig.bus.since(0, 10)[0].data["tokens_per_s"].as_f64().unwrap();
     // 7 tokens that took at least 50 ms: at most 140 per second.
     assert!(rate > 0.0 && rate <= 140.0, "{rate}");
+}
+
+fn access(allow: &[&str], map: &[(&str, &str)], budget: u64) -> Arc<Access> {
+    Arc::new(Access {
+        allow: allow.iter().map(|s| s.to_string()).collect(),
+        map: map.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        budget,
+        spent: Default::default(),
+    })
+}
+
+async fn ask_as(infer: &Arc<Inference>, access: &Arc<Access>, model: &str) -> (u16, String) {
+    let caller = Caller {
+        agent: Some("worker".into()),
+        priority: TaskPriority::NpuInfer,
+        access: Some(access.clone()),
+    };
+    match infer.chat(caller, Bytes::from(hello(model).to_string())).await {
+        Ok(response) => {
+            let status = response.status().as_u16();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        }
+        Err(e) => (e.status.as_u16(), e.message),
+    }
+}
+
+#[tokio::test]
+async fn agents_get_only_the_models_their_manifest_allows() {
+    let (a, url_a) = start_fake("a").await;
+    let (b, url_b) = start_fake("b").await;
+    let rig = rig(
+        "access",
+        &two_providers(&url_a, &url_b, "[aliases]\ndefault = [\"ma\"]\nfast = [\"mb\"]"),
+    );
+
+    // Allowed alias; a model behind another alias is not reachable by name.
+    let only_default = access(&["default"], &[], 0);
+    assert_eq!(ask_as(&rig.infer, &only_default, "default").await.0, 200);
+    let (status, message) = ask_as(&rig.infer, &only_default, "fast").await;
+    assert_eq!((status, message.as_str()), (403, "this agent may not use model 'fast'"));
+    assert_eq!(ask_as(&rig.infer, &only_default, "mb").await.0, 403);
+    assert_eq!(b.served.load(Ordering::SeqCst), 0, "a refused request reaches no provider");
+
+    // An override: the agent asks for `default` and gets `fast`.
+    let remapped = access(&["fast"], &[("default", "fast")], 0);
+    let (status, body) = ask_as(&rig.infer, &remapped, "default").await;
+    assert_eq!(status, 200);
+    assert!(body.contains("from b"), "{body}");
+
+    // No permissions at all.
+    assert_eq!(ask_as(&rig.infer, &access(&[], &[], 0), "default").await.0, 403);
+
+    let denied: Vec<_> =
+        rig.bus.since(0, 100).into_iter().filter(|e| e.kind == "inference.denied").collect();
+    assert_eq!(denied.len(), 3);
+    assert_eq!(denied[0].agent.as_deref(), Some("worker"));
+    assert_eq!(a.served.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn token_budget_stops_an_agent_once_used_up() {
+    let (a, url_a) = start_fake("a").await;
+    let rig = rig("budget", &two_providers(&url_a, &url_a, "[aliases]\ndefault = [\"ma\"]"));
+    // Each answer from the stand-in costs 5 + 7 = 12 tokens.
+    let limited = access(&["default"], &[], 20);
+    assert_eq!(ask_as(&rig.infer, &limited, "default").await.0, 200);
+    assert_eq!(limited.spent.load(Ordering::SeqCst), 12);
+    assert_eq!(
+        ask_as(&rig.infer, &limited, "default").await.0,
+        200,
+        "12 of 20 used: still allowed"
+    );
+    assert_eq!(limited.spent.load(Ordering::SeqCst), 24);
+    let (status, message) = ask_as(&rig.infer, &limited, "default").await;
+    assert_eq!((status, message.as_str()), (429, "token budget used up (24 of 20)"));
+    assert_eq!(a.served.load(Ordering::SeqCst), 2);
+
+    // Another agent's budget is its own; no budget means no limit.
+    let other = access(&["default"], &[], 0);
+    for _ in 0..3 {
+        assert_eq!(ask_as(&rig.infer, &other, "default").await.0, 200);
+    }
+    assert_eq!(other.spent.load(Ordering::SeqCst), 36);
+}
+
+/// Send raw bytes to an agent proxy and return everything it answers.
+async fn through_proxy(rig: &Rig, models: Option<Arc<Access>>, request: String) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let models = models
+        .map(|access| Arc::new(crate::proxy::ModelAccess { infer: rig.infer.clone(), access }));
+    let proxy = tokio::spawn(crate::proxy::serve(
+        listener,
+        Vec::new(),
+        rig.bus.clone(),
+        "worker".into(),
+        models,
+    ));
+    let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).await.unwrap();
+    proxy.abort();
+    reply
+}
+
+fn post_chat(body: &Value) -> String {
+    let body = body.to_string();
+    format!(
+        "POST http://aether/v1/chat/completions HTTP/1.1\r\nHost: aether\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+#[tokio::test]
+async fn agent_proxy_serves_the_model_endpoint() {
+    let (a, url_a) = start_fake("a").await;
+    let rig = rig("proxy-models", &two_providers(&url_a, &url_a, "[aliases]\ndefault = [\"ma\"]"));
+    let allowed = access(&["default"], &[], 0);
+
+    let reply = through_proxy(&rig, Some(allowed.clone()), post_chat(&hello("default"))).await;
+    assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "{reply}");
+    assert!(reply.contains("Connection: close\r\n") && reply.contains("from a"), "{reply}");
+    assert_eq!(allowed.spent.load(Ordering::SeqCst), 12);
+    let event = rig.bus.since(0, 10).pop().unwrap();
+    assert_eq!(
+        (event.kind.as_str(), event.agent.as_deref()),
+        ("inference.completed", Some("worker"))
+    );
+
+    // Streamed replies pass through as they come.
+    let mut streaming = hello("default");
+    streaming["stream"] = json!(true);
+    let reply = through_proxy(&rig, Some(allowed.clone()), post_chat(&streaming)).await;
+    assert!(
+        reply.contains("text/event-stream") && reply.trim_end().ends_with("data: [DONE]"),
+        "{reply}"
+    );
+
+    // The model list shows what the agent may ask for.
+    let list = "GET http://aether/v1/models HTTP/1.1\r\nHost: aether\r\n\r\n".to_owned();
+    let reply = through_proxy(&rig, Some(allowed.clone()), list).await;
+    assert!(
+        reply.starts_with("HTTP/1.1 200 OK") && reply.contains("\"id\":\"default\""),
+        "{reply}"
+    );
+
+    // Refusals: a model that is not allowed, no access at all, bad requests.
+    let reply = through_proxy(&rig, Some(allowed.clone()), post_chat(&hello("ma"))).await;
+    assert!(
+        reply.starts_with("HTTP/1.1 403 Forbidden") && reply.contains("may not use"),
+        "{reply}"
+    );
+    let reply = through_proxy(&rig, None, post_chat(&hello("default"))).await;
+    assert!(
+        reply.starts_with("HTTP/1.1 403 Forbidden") && reply.contains("no model access"),
+        "{reply}"
+    );
+    let no_length = "POST http://aether/v1/chat/completions HTTP/1.1\r\nHost: aether\r\n\r\n{}";
+    let reply = through_proxy(&rig, Some(allowed.clone()), no_length.to_owned()).await;
+    assert!(reply.starts_with("HTTP/1.1 411"), "{reply}");
+    let elsewhere = "GET http://aether/v1/tokens HTTP/1.1\r\nHost: aether\r\n\r\n".to_owned();
+    let reply = through_proxy(&rig, Some(allowed), elsewhere).await;
+    assert!(reply.starts_with("HTTP/1.1 404"), "{reply}");
+    assert_eq!(a.served.load(Ordering::SeqCst), 2);
 }

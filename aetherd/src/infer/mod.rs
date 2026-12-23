@@ -66,6 +66,22 @@ impl InferError {
 pub struct Caller {
     pub agent: Option<String>,
     pub priority: TaskPriority,
+    /// Limits on what the caller may use; `None` means no limits.
+    pub access: Option<Arc<Access>>,
+}
+
+/// An agent's model permissions, from its manifest, and what it has used.
+#[derive(Default)]
+pub struct Access {
+    /// Aliases or models the agent may use.
+    pub allow: Vec<String>,
+    /// Name the agent asks for -> the name used instead.
+    pub map: std::collections::BTreeMap<String, String>,
+    /// Tokens (input plus output) allowed in total; 0 means no limit.
+    pub budget: u64,
+    /// Tokens used so far. Counted when a request ends, so requests running
+    /// at the same time can together overshoot the budget once.
+    pub spent: std::sync::atomic::AtomicU64,
 }
 
 pub struct Inference {
@@ -194,8 +210,30 @@ impl Inference {
         if !request.is_object() {
             return Err(InferError::new(StatusCode::BAD_REQUEST, "request body must be an object"));
         }
-        let asked = request["model"].as_str().unwrap_or("default").to_owned();
+        let mut asked = request["model"].as_str().unwrap_or("default").to_owned();
         let stream = request["stream"].as_bool().unwrap_or(false);
+        if let Some(access) = &caller.access {
+            if let Some(instead) = access.map.get(&asked) {
+                asked = instead.clone();
+            }
+            let spent = access.spent.load(std::sync::atomic::Ordering::Relaxed);
+            let denied = if !access.allow.contains(&asked) {
+                Some((StatusCode::FORBIDDEN, format!("this agent may not use model '{asked}'")))
+            } else if access.budget > 0 && spent >= access.budget {
+                let message = format!("token budget used up ({spent} of {})", access.budget);
+                Some((StatusCode::TOO_MANY_REQUESTS, message))
+            } else {
+                None
+            };
+            if let Some((status, message)) = denied {
+                self.bus.emit(
+                    "inference.denied",
+                    caller.agent.as_deref(),
+                    json!({ "alias": asked, "reason": message }),
+                );
+                return Err(InferError::new(status, message));
+            }
+        }
         let chain = self.registry().resolve(&asked).ok_or_else(|| {
             InferError::new(StatusCode::NOT_FOUND, format!("no model or alias named '{asked}'"))
         })?;
@@ -218,6 +256,7 @@ impl Inference {
                 asked: asked.clone(),
                 target: target.clone(),
                 node: self.node.clone(),
+                access: caller.access.clone(),
                 stream,
                 priority: caller.priority,
                 arrived,
@@ -359,6 +398,7 @@ struct Meter {
     asked: String,
     target: Target,
     node: String,
+    access: Option<Arc<Access>>,
     stream: bool,
     priority: TaskPriority,
     arrived: Instant,
@@ -411,6 +451,9 @@ impl Meter {
             data["first_byte_ms"] = json!(first.duration_since(self.admitted).as_millis() as u64);
         }
         if let Some((input, output)) = usage(&self.tail) {
+            if let Some(access) = &self.access {
+                access.spent.fetch_add(input + output, std::sync::atomic::Ordering::Relaxed);
+            }
             data["input_tokens"] = json!(input);
             data["output_tokens"] = json!(output);
             data["cost_usd"] = json!(self.target.model.cost(input, output));
