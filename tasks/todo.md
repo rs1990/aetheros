@@ -56,7 +56,8 @@ data partition.
 
 Measured 2026-12-23 (arm64, QEMU with hardware acceleration): agent spawn 18-29 ms from
 request to the program running (target under 100 ms); aetherd 3-5 MB resident; 76 MiB RAM in
-use at idle; kernel start to READY 0.9 s; image 431 MB.
+use at idle; kernel start to READY 0.9 s; image 431 MB. amd64 (emulated, not representative)
+passes the same boot and agent tests: READY in 19 s, spawn 91-302 ms.
 
 Differences from the plan, and what is left for later milestones:
 - Agents get a dedicated unprivileged user each instead of a user namespace. Same effect
@@ -71,19 +72,32 @@ Differences from the plan, and what is left for later milestones:
 
 ## M3. Inference service and model switching
 - [ ] `llama-server` in image, managed by aetherd
-- [ ] Router: local + remote providers, allowlist, budget, priority queue
-- [ ] Model registry with aliases (`default`, `fast`, `vision`, `embed`). Agents name an alias,
-      never a model, so one change retargets every agent
-- [ ] Switching: `aether model ls|pull|use <alias> <model>`; takes effect on the next request,
-      no agent restart; new model is loaded before the old one is released; in-flight requests
-      finish on the old one; per-agent override; ordered fallback chain when a model is down
-- [ ] Per-request metrics on the event bus: queue wait, time to first token, tokens/s,
-      input/output tokens, cost, model, node
-- [ ] Inbound OpenAI-compatible endpoint so other systems can use AetherOS as a model backend
-- [ ] Secrets in `/data/secrets`
+- [x] Router for OpenAI-compatible providers (remote services, or a model server on the
+      network), with a per-provider concurrency limit and a priority queue
+      (interactive > agent > background, oldest first)
+- [ ] Router: Anthropic provider; managed local provider; per-agent allowlist and budget
+- [x] Model registry with aliases (any name; `default`, `fast`, `vision`, `embed` by
+      convention). Callers name an alias, never a model, so one change retargets everyone
+- [x] Switching: `aether model ls|use <alias> <model>...|config <file>`; takes effect on the
+      next request, nothing restarted; in-flight requests finish on the old model; ordered
+      fallback chain when a model is down, overloaded or rate-limited
+- [ ] Switching: `aether model pull`; new local model loaded before the old one is released;
+      per-agent override
+- [x] Per-request metrics on the event bus: queue wait, time to first byte, tokens/s,
+      input/output tokens, cost, model, provider, node, priority
+- [x] Inbound OpenAI-compatible endpoint (`POST /v1/chat/completions`, `GET /v1/models`) so
+      other systems can use AetherOS as a model backend
+- [x] Provider keys in `/data/secrets/providers`: set on the machine only
+      (`aether secret set`), root-only files, never in events, logs or API replies
 - [ ] `aether-agent` tool loop
 - [ ] Done: local-model agent task, remote-provider agent task, priority queue test, and a
       default-model switch under load with no failed request
+
+Done so far (2026-12-23): priority-queue test and switch-under-load test (16 concurrent
+callers, alias switched mid-run, no failed request, nothing sent after the switch reached
+the old model) pass as unit tests against stand-in providers; `tests/infer.py` proves the
+same path in the booted image over HTTPS. Not yet exercised against a real provider or a
+real model.
 
 ## M4. Persistent semantic store
 - [ ] SQLite persistence, embeddings via inference service

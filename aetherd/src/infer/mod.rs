@@ -1,0 +1,449 @@
+//! Inference router: one OpenAI-compatible endpoint in front of every model.
+//!
+//! A request names an alias (or a model). The router resolves it against
+//! the registry as it is at that moment, waits for a slot at the provider
+//! in priority order, forwards the request, and streams the answer back.
+//! If a model is unavailable the next one in the alias's chain is tried.
+//!
+//! Switching an alias swaps the registry atomically: requests already in
+//! flight finish on the model they started with, the next request uses
+//! the new one, and nothing is restarted.
+//!
+//! Each request ends with exactly one `inference.completed` or
+//! `inference.failed` event carrying its timings, token counts and cost.
+
+pub mod gate;
+pub mod registry;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, RwLock};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use aether_core::scheduler::TaskPriority;
+use axum::body::{Body, Bytes};
+use axum::http::{header, HeaderValue, Request, Response, StatusCode};
+use http_body::{Body as HttpBody, Frame};
+use hyper_rustls::HttpsConnector;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
+use serde_json::{json, Value};
+
+use crate::events::EventBus;
+use gate::{Gate, Permit};
+use registry::{Registry, Target};
+
+/// Largest request body accepted (images are sent inline as base64).
+pub const MAX_REQUEST_BYTES: usize = 32 << 20;
+/// How long a provider may take to start answering.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
+/// End of the response kept to read the token counts from.
+const TAIL_BYTES: usize = 16 * 1024;
+const CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
+
+pub struct InferError {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+impl InferError {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self { status, message: message.into() }
+    }
+}
+
+/// Who is asking, for accounting and ordering.
+pub struct Caller {
+    pub agent: Option<String>,
+    pub priority: TaskPriority,
+}
+
+pub struct Inference {
+    registry: RwLock<Arc<Registry>>,
+    /// Serialises configuration changes (read, modify, save, swap).
+    update: Mutex<()>,
+    gates: Mutex<HashMap<String, (u32, Arc<Gate>)>>,
+    client: Client<HttpsConnector<HttpConnector>, Body>,
+    bus: Arc<EventBus>,
+    config_path: PathBuf,
+    secrets_dir: PathBuf,
+    node: String,
+}
+
+impl Inference {
+    /// Load the registry from `config_path` (missing means empty).
+    pub fn load(
+        bus: Arc<EventBus>,
+        config_path: PathBuf,
+        secrets_dir: PathBuf,
+        node: String,
+    ) -> Result<Self, String> {
+        let registry = match std::fs::read_to_string(&config_path) {
+            Ok(text) => {
+                Registry::parse(&text).map_err(|e| format!("{}: {e}", config_path.display()))?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Registry::default(),
+            Err(e) => return Err(format!("{}: {e}", config_path.display())),
+        };
+        Ok(Self {
+            registry: RwLock::new(Arc::new(registry)),
+            update: Mutex::new(()),
+            gates: Mutex::new(HashMap::new()),
+            client: build_client()?,
+            bus,
+            config_path,
+            secrets_dir,
+            node,
+        })
+    }
+
+    /// The registry as it is now. Callers keep using the copy they took.
+    pub fn registry(&self) -> Arc<Registry> {
+        self.registry.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Replace the whole registry.
+    pub fn set_registry(&self, next: Registry) -> Result<(), String> {
+        let _guard = self.update.lock().unwrap_or_else(|e| e.into_inner());
+        self.commit(next)
+    }
+
+    /// Point an alias at a new chain of models.
+    pub fn set_alias(&self, alias: &str, chain: Vec<String>) -> Result<(), String> {
+        let _guard = self.update.lock().unwrap_or_else(|e| e.into_inner());
+        let next = self.registry().with_alias(alias, chain.clone())?;
+        self.commit(next)?;
+        self.bus.emit("model.alias_changed", None, json!({ "alias": alias, "models": chain }));
+        Ok(())
+    }
+
+    /// Save first, then swap: a change that cannot be saved does not apply.
+    fn commit(&self, next: Registry) -> Result<(), String> {
+        next.validate()?;
+        if let Some(dir) = self.config_path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("save configuration: {e}"))?;
+        }
+        let tmp = self.config_path.with_extension("tmp");
+        std::fs::write(&tmp, next.to_toml())
+            .and_then(|()| std::fs::rename(&tmp, &self.config_path))
+            .map_err(|e| format!("save configuration: {e}"))?;
+        *self.registry.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+        Ok(())
+    }
+
+    /// Store a provider's API key. Only its name is ever reported back.
+    pub fn set_secret(&self, name: &str, value: &str) -> Result<(), String> {
+        let value = value.trim();
+        if !registry::valid_id(name) {
+            return Err("invalid secret name".into());
+        }
+        if value.is_empty() || value.contains(|c: char| c.is_control()) {
+            return Err("secret must be one line of printable text".into());
+        }
+        crate::auth::write_private_dir(&self.secrets_dir)
+            .and_then(|()| {
+                crate::auth::write_private(&self.secrets_dir.join(name), value.as_bytes())
+            })
+            .map_err(|e| format!("save secret: {e}"))
+    }
+
+    fn secret(&self, name: &str) -> Result<String, String> {
+        std::fs::read_to_string(self.secrets_dir.join(name))
+            .map(|s| s.trim().to_owned())
+            .map_err(|_| format!("no key stored for '{name}'"))
+    }
+
+    fn gate(&self, target: &Target) -> Arc<Gate> {
+        let mut gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+        let slots = target.provider.max_concurrent;
+        match gates.get(&target.provider_id) {
+            Some((size, gate)) if *size == slots => gate.clone(),
+            // New provider, or its limit changed: requests already admitted
+            // keep the old gate until they finish.
+            _ => {
+                let gate = Gate::new(slots);
+                gates.insert(target.provider_id.clone(), (slots, gate.clone()));
+                gate
+            }
+        }
+    }
+
+    /// Serve one chat-completion request.
+    pub async fn chat(
+        self: &Arc<Self>,
+        caller: Caller,
+        body: Bytes,
+    ) -> Result<Response<Body>, InferError> {
+        let mut request: Value = serde_json::from_slice(&body)
+            .map_err(|e| InferError::new(StatusCode::BAD_REQUEST, format!("request body: {e}")))?;
+        if !request.is_object() {
+            return Err(InferError::new(StatusCode::BAD_REQUEST, "request body must be an object"));
+        }
+        let asked = request["model"].as_str().unwrap_or("default").to_owned();
+        let stream = request["stream"].as_bool().unwrap_or(false);
+        let chain = self.registry().resolve(&asked).ok_or_else(|| {
+            InferError::new(StatusCode::NOT_FOUND, format!("no model or alias named '{asked}'"))
+        })?;
+        if stream {
+            // Ask for token counts at the end of the stream.
+            request["stream_options"]["include_usage"] = Value::Bool(true);
+        }
+
+        let arrived = Instant::now();
+        let mut last_error = InferError::new(StatusCode::BAD_GATEWAY, "no model available");
+        for target in chain {
+            let Some(permit) = self.gate(&target).acquire(caller.priority).await else {
+                last_error =
+                    InferError::new(StatusCode::TOO_MANY_REQUESTS, "too many requests waiting");
+                continue;
+            };
+            let meter = Meter {
+                bus: self.bus.clone(),
+                agent: caller.agent.clone(),
+                asked: asked.clone(),
+                target: target.clone(),
+                node: self.node.clone(),
+                stream,
+                priority: caller.priority,
+                arrived,
+                admitted: Instant::now(),
+                first_byte: None,
+                status: 0,
+                tail: Vec::new(),
+                done: false,
+            };
+            request["model"] = Value::String(target.model.name.clone());
+            match self.send(&target, &request).await {
+                Ok(response) if !retryable(response.status()) => {
+                    return Ok(metered(response, meter, permit));
+                }
+                Ok(response) => {
+                    let status = response.status();
+                    last_error = InferError::new(
+                        StatusCode::BAD_GATEWAY,
+                        format!("model '{}' answered {status}", target.model_id),
+                    );
+                    meter.fail(&format!("status {}", status.as_u16()));
+                }
+                Err(error) => {
+                    meter.fail(&error);
+                    last_error = InferError::new(
+                        StatusCode::BAD_GATEWAY,
+                        format!("model '{}': {error}", target.model_id),
+                    );
+                }
+            }
+        }
+        Err(last_error)
+    }
+
+    async fn send(
+        &self,
+        target: &Target,
+        request: &Value,
+    ) -> Result<Response<hyper::body::Incoming>, String> {
+        let body = serde_json::to_vec(request).map_err(|e| format!("encode request: {e}"))?;
+        let mut builder = Request::post(format!("{}/chat/completions", target.provider.base_url))
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(name) = &target.provider.secret {
+            let mut value = HeaderValue::from_str(&format!("Bearer {}", self.secret(name)?))
+                .map_err(|_| format!("key '{name}' contains invalid characters"))?;
+            value.set_sensitive(true);
+            builder = builder.header(header::AUTHORIZATION, value);
+        }
+        let outgoing = builder.body(Body::from(body)).map_err(|e| format!("build request: {e}"))?;
+        match tokio::time::timeout(RESPONSE_TIMEOUT, self.client.request(outgoing)).await {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(e)) => Err(format!("cannot reach provider: {e}")),
+            Err(_) => Err("provider did not answer in time".into()),
+        }
+    }
+}
+
+/// Failures worth trying the next model for: the provider is down,
+/// overloaded or rate-limiting. Other errors are the request's own fault
+/// and would fail the same way anywhere.
+fn retryable(status: StatusCode) -> bool {
+    status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS
+}
+
+fn build_client() -> Result<Client<HttpsConnector<HttpConnector>, Body>, String> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::CertificateDer;
+
+    let mut roots = rustls::RootCertStore::empty();
+    // Without the bundle, HTTPS providers fail with a certificate error;
+    // plain-HTTP providers on the local network still work.
+    if let Ok(certs) = CertificateDer::pem_file_iter(CA_BUNDLE) {
+        roots.add_parsable_certificates(certs.flatten());
+    }
+    #[allow(deprecated)] // see auth::tls_config
+    let provider = rustls::crypto::ring::default_provider();
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS versions: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config(tls)
+        .https_or_http()
+        .enable_http1()
+        .build();
+    Ok(Client::builder(TokioExecutor::new())
+        .pool_idle_timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(8)
+        .build(connector))
+}
+
+/// Per-request measurements; emits the request's single event.
+struct Meter {
+    bus: Arc<EventBus>,
+    agent: Option<String>,
+    asked: String,
+    target: Target,
+    node: String,
+    stream: bool,
+    priority: TaskPriority,
+    arrived: Instant,
+    admitted: Instant,
+    first_byte: Option<Instant>,
+    status: u16,
+    tail: Vec<u8>,
+    done: bool,
+}
+
+impl Meter {
+    fn base(&self) -> Value {
+        json!({
+            "alias": self.asked,
+            "model": self.target.model_id,
+            "provider": self.target.provider_id,
+            "node": self.node,
+            "stream": self.stream,
+            "priority": format!("{:?}", self.priority).to_lowercase(),
+            "queue_ms": self.admitted.duration_since(self.arrived).as_millis() as u64,
+        })
+    }
+
+    fn fail(mut self, error: &str) {
+        self.done = true;
+        let mut data = self.base();
+        data["error"] = Value::String(error.to_owned());
+        self.bus.emit("inference.failed", self.agent.as_deref(), data);
+    }
+
+    fn observe(&mut self, chunk: &[u8]) {
+        self.first_byte.get_or_insert_with(Instant::now);
+        self.tail.extend_from_slice(chunk);
+        if self.tail.len() > 2 * TAIL_BYTES {
+            let cut = self.tail.len() - TAIL_BYTES;
+            self.tail.drain(..cut);
+        }
+    }
+
+    /// `complete` is false when the client went away before the end.
+    fn finish(&mut self, complete: bool) {
+        if std::mem::replace(&mut self.done, true) {
+            return;
+        }
+        let now = Instant::now();
+        let mut data = self.base();
+        data["status"] = json!(self.status);
+        data["total_ms"] = json!(now.duration_since(self.arrived).as_millis() as u64);
+        if let Some(first) = self.first_byte {
+            data["first_byte_ms"] = json!(first.duration_since(self.admitted).as_millis() as u64);
+        }
+        if let Some((input, output)) = usage(&self.tail) {
+            data["input_tokens"] = json!(input);
+            data["output_tokens"] = json!(output);
+            data["cost_usd"] = json!(self.target.model.cost(input, output));
+            let generating = now.duration_since(self.first_byte.unwrap_or(self.admitted));
+            if output > 0 && generating > Duration::ZERO {
+                let rate = output as f64 / generating.as_secs_f64();
+                data["tokens_per_s"] = json!((rate * 10.0).round() / 10.0);
+            }
+        }
+        let ok = complete && (200..300).contains(&self.status);
+        if !complete {
+            data["error"] = json!("client disconnected");
+        }
+        let kind = if ok { "inference.completed" } else { "inference.failed" };
+        self.bus.emit(kind, self.agent.as_deref(), data);
+    }
+}
+
+/// Input and output token counts from the last `"usage"` object in a
+/// response (a JSON document or a server-sent event stream).
+fn usage(tail: &[u8]) -> Option<(u64, u64)> {
+    const KEY: &[u8] = b"\"usage\":";
+    let mut end = tail.len();
+    // Later chunks of a stream may carry `"usage":null`; search backwards
+    // for the last one that is an object.
+    while let Some(at) = tail[..end].windows(KEY.len()).rposition(|w| w == KEY) {
+        let mut values = serde_json::Deserializer::from_slice(&tail[at + KEY.len()..]).into_iter();
+        if let Some(Ok(Value::Object(usage))) = values.next() {
+            let count = |key: &str| usage.get(key).and_then(Value::as_u64);
+            return Some((count("prompt_tokens")?, count("completion_tokens")?));
+        }
+        end = at;
+    }
+    None
+}
+
+/// Wrap a provider's response so that its body is measured as it streams
+/// through and the provider slot is held until it ends.
+fn metered(
+    response: Response<hyper::body::Incoming>,
+    mut meter: Meter,
+    permit: Permit,
+) -> Response<Body> {
+    let (mut parts, body) = response.into_parts();
+    meter.status = parts.status.as_u16();
+    // The body is re-framed on the way out.
+    for name in [header::CONNECTION, header::TRANSFER_ENCODING, header::CONTENT_LENGTH] {
+        parts.headers.remove(name);
+    }
+    Response::from_parts(parts, Body::new(Metered { inner: body, meter, _permit: permit }))
+}
+
+struct Metered {
+    inner: hyper::body::Incoming,
+    meter: Meter,
+    _permit: Permit,
+}
+
+impl HttpBody for Metered {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        match &polled {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    self.meter.observe(data);
+                }
+            }
+            Poll::Ready(Some(Err(_))) => self.meter.finish(false),
+            Poll::Ready(None) => self.meter.finish(true),
+            Poll::Pending => {}
+        }
+        polled
+    }
+}
+
+impl Drop for Metered {
+    fn drop(&mut self) {
+        // Reached without `finish` only if the client stopped reading.
+        self.meter.finish(false);
+    }
+}
+
+#[cfg(test)]
+mod tests;

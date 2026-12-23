@@ -20,6 +20,10 @@ usage: aether <command>
   agent logs <name> [bytes]      the agent's recent output
   agent stop <name>              stop an agent
   events [--after SEQ] [--limit N]   events as JSON lines, oldest first
+  model ls                       aliases, models and providers
+  model use <alias> <model>...   point an alias at a model (extra models are fallbacks)
+  model config <file.toml>       replace the model configuration
+  secret set <name>              store a provider key, read from standard input
   token create <label>           create an API token (shown once)
   token ls                       list token labels
   token revoke <label>           revoke a token";
@@ -87,6 +91,27 @@ fn run(args: &[&str]) -> Result<String, String> {
             let reply = json_call("GET", &format!("/v1/events?{}", query.join("&")), None)?;
             let events = reply["events"].as_array().cloned().unwrap_or_default();
             Ok(events.iter().map(|e| format!("{e}\n")).collect())
+        }
+        ["model", "ls"] => Ok(format_models(&json_call("GET", "/v1/inference", None)?)),
+        ["model", "use", alias, models @ ..] if !models.is_empty() => {
+            let body = json!({ "models": models }).to_string();
+            let path = format!("/v1/inference/aliases/{}", segment(alias)?);
+            json_call("PUT", &path, Some(body.as_bytes()))?;
+            Ok(format!("{alias} -> {}\n", models.join(", ")))
+        }
+        ["model", "config", file] => {
+            let config = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+            let reply = json_call("PUT", "/v1/inference/config", Some(&config))?;
+            Ok(format_models(&reply))
+        }
+        ["secret", "set", name] => {
+            // Read from standard input so the key never appears in a
+            // command line or shell history.
+            let mut key = String::new();
+            std::io::stdin().read_to_string(&mut key).map_err(|e| format!("read key: {e}"))?;
+            let path = format!("/v1/inference/secrets/{}", segment(name)?);
+            json_call("PUT", &path, Some(key.as_bytes()))?;
+            Ok(format!("stored {name}\n"))
         }
         ["token", "create", label] => {
             let body = json!({ "label": label }).to_string();
@@ -207,6 +232,33 @@ fn describe_state(agent: &Value) -> String {
     }
 }
 
+fn format_models(registry: &Value) -> String {
+    let empty = serde_json::Map::new();
+    let table = |key: &str| registry[key].as_object().unwrap_or(&empty).clone();
+    let (aliases, models, providers) = (table("aliases"), table("models"), table("providers"));
+    if models.is_empty() && providers.is_empty() {
+        return "no models configured\n".into();
+    }
+    let mut out = String::new();
+    for (alias, chain) in &aliases {
+        let chain: Vec<&str> = chain.as_array().into_iter().flatten().map(text).collect();
+        out.push_str(&format!("alias    {alias:<20} -> {}\n", chain.join(", ")));
+    }
+    for (id, model) in &models {
+        let (provider, name) = (text(&model["provider"]), text(&model["name"]));
+        out.push_str(&format!("model    {id:<20} {name} at {provider}\n"));
+    }
+    for (id, provider) in &providers {
+        let key = provider["secret"].as_str().map(|s| format!(", key '{s}'")).unwrap_or_default();
+        out.push_str(&format!(
+            "provider {id:<20} {} ({} at once{key})\n",
+            text(&provider["base_url"]),
+            provider["max_concurrent"]
+        ));
+    }
+    out
+}
+
 fn format_agents(reply: &Value) -> String {
     let agents = reply["agents"].as_array().cloned().unwrap_or_default();
     if agents.is_empty() {
@@ -275,6 +327,22 @@ mod tests {
         assert!(run(&["events", "--after", "x"]).is_err());
         assert!(run(&["events", "--bogus", "1"]).is_err());
         assert!(run(&["agent", "logs", "a", "many"]).is_err());
+        assert!(run(&["model", "use", "default"]).is_err(), "alias needs at least one model");
+    }
+
+    #[test]
+    fn model_listing() {
+        assert_eq!(format_models(&json!({})), "no models configured\n");
+        let listing = format_models(&json!({
+            "aliases": { "default": ["small", "big"] },
+            "models": { "small": { "provider": "lab", "name": "qwen" } },
+            "providers": { "lab": { "base_url": "http://h/v1", "max_concurrent": 4, "secret": "lab" } },
+        }));
+        let lines: Vec<&str> = listing.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with("alias") && lines[0].ends_with("-> small, big"));
+        assert!(lines[1].ends_with("qwen at lab"));
+        assert!(lines[2].ends_with("http://h/v1 (4 at once, key 'lab')"));
     }
 
     #[test]

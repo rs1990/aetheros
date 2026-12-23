@@ -64,10 +64,13 @@ class Shell:
     def manifest(self, name, script, extra=""):
         """Write a manifest that runs `script` with sh and return its path."""
         path = f"/tmp/{name}.toml"
-        text = f'name = "{name}"\nexec = ["/bin/sh", "-c", {json.dumps(script)}]\n{extra}'
+        self.write(path, f'name = "{name}"\nexec = ["/bin/sh", "-c", {json.dumps(script)}]\n{extra}')
+        return path
+
+    def write(self, path, text):
+        """Create a file in the guest with exactly this content."""
         encoded = base64.b64encode(text.encode()).decode()
         self.ok(f"echo {encoded} | base64 -d > {path}")
-        return path
 
     def agent(self, name):
         return json.loads(self.ok(f"aether agent show {name}"))
@@ -97,8 +100,8 @@ class Web(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def https(path, token=None, fingerprint=None):
-    """GET from the forwarded API port. Returns (status, parsed body)."""
+def https(path, token=None, fingerprint=None, method="GET", body=None, headers=()):
+    """Call the forwarded API port. Returns (status, parsed body)."""
     context = ssl.create_default_context()
     # The certificate is self-signed; trust is by pinned fingerprint.
     context.check_hostname = False
@@ -108,15 +111,33 @@ def https(path, token=None, fingerprint=None):
             if fingerprint:
                 seen = hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()
                 assert seen == fingerprint, "TLS certificate does not match the pinned fingerprint"
-            auth = f"Authorization: Bearer {token}\r\n" if token else ""
-            tls.sendall(
-                f"GET {path} HTTP/1.1\r\nHost: aether\r\n{auth}Connection: close\r\n\r\n".encode()
-            )
+            lines = [f"{method} {path} HTTP/1.1", "Host: aether", "Connection: close", *headers]
+            if token:
+                lines.append(f"Authorization: Bearer {token}")
+            payload = json.dumps(body).encode() if body is not None else b""
+            if body is not None:
+                lines += ["Content-Type: application/json", f"Content-Length: {len(payload)}"]
+            tls.sendall("\r\n".join(lines).encode() + b"\r\n\r\n" + payload)
             reply = b""
             while chunk := tls.recv(65536):
                 reply += chunk
     head, _, body = reply.partition(b"\r\n\r\n")
+    if b"transfer-encoding: chunked" in head.lower():
+        body = dechunk(body)
+    if b"text/event-stream" in head.lower():
+        return int(head.split()[1]), body.decode()
     return int(head.split()[1]), json.loads(body) if body else None
+
+
+def dechunk(data):
+    out = b""
+    while data:
+        size, _, data = data.partition(b"\r\n")
+        size = int(size.split(b";")[0], 16)
+        if size == 0:
+            break
+        out, data = out + data[:size], data[size + 2:]
+    return out
 
 
 def websocket_events(token, after, count):

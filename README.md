@@ -103,8 +103,43 @@ is one event on a single ordered stream, kept in memory and appended to
 | `GET /v1/agents`, `POST /v1/agents` | List agents; start one (body: manifest) |
 | `GET /v1/agents/{name}`, `DELETE /v1/agents/{name}` | Inspect; stop |
 | `GET /v1/agents/{name}/logs` | Recent output |
+| `POST /v1/chat/completions`, `GET /v1/models` | OpenAI-compatible inference |
+| `GET /v1/inference`, `PUT /v1/inference/aliases/{alias}` | Model configuration; switch an alias |
 | `GET /v1/events?after=SEQ&limit=N` | Events after a sequence number |
 | `GET /v1/events/stream?after=SEQ` | WebSocket: history, then live events |
+
+### Models
+
+Callers never name a concrete model. They name an **alias**, and an alias is an ordered
+list of models: the first is used, the rest are fallbacks if it is down, overloaded or
+rate-limited. Pointing an alias somewhere else takes effect on the next request; requests
+in flight finish where they started and nothing is restarted.
+
+```toml
+[providers.lab]                    # any OpenAI-compatible server
+kind = "openai"
+base_url = "http://10.0.0.5:8080/v1"
+secret = "lab"                     # optional key, stored with `aether secret set lab`
+max_concurrent = 4                 # the rest wait: interactive first, background last
+
+[models.small]
+provider = "lab"
+name = "qwen2.5-0.5b-instruct"
+
+[aliases]
+default = ["small"]
+```
+
+```
+aether model config models.toml    # load the configuration
+aether model ls
+aether model use default big small # switch; `small` becomes the fallback
+```
+
+`POST /v1/chat/completions` and `GET /v1/models` follow the OpenAI API, so existing clients
+and other AI systems can use the machine as a model backend. Every request leaves one
+event with its model, queue wait, time to first byte, token counts, tokens per second and
+cost.
 
 Tokens are created on the machine itself (`aether token create <label>`) and cannot be
 managed over the network. Only their hashes are stored. A token grants full control of the
@@ -115,13 +150,13 @@ machine's agents.
 | Path | What |
 |---|---|
 | `aether-init/` | PID 1 (both boot stages, supervision, shutdown) |
-| `aetherd/` | Control plane: API, agent supervisor and sandbox, egress proxy, event bus |
+| `aetherd/` | Control plane: API, agent supervisor and sandbox, egress proxy, event bus, inference router |
 | `aether-cli/` | `aesh`, the console shell, and `aether`, the control-plane client |
 | `aether-core/` | Priority scheduler, memory-pressure model, agent identity |
 | `aether-usdf/` | Vector store, path trie, retention scoring |
 | `aether-cluster/` | Gossip membership state machine |
 | `image/` | Image build (Dockerfile, assembly script, root overlay) and QEMU launcher |
-| `tests/` | Boot test; control-plane and sandbox test |
+| `tests/` | Boot test; control-plane and sandbox test; inference router test |
 | `tasks/todo.md` | Milestone checklist |
 
 ## Building and running
@@ -133,7 +168,7 @@ Python 3.
 ```bash
 make image            # build build/arm64/out/aether-arm64.img
 make run              # boot it in QEMU; the serial console is this terminal
-make test             # unit tests, lint, boot test, control-plane and sandbox test
+make test             # unit tests, lint, and the three tests that boot the image
 
 make image ARCH=amd64 # x86_64 image for UEFI PCs
 ```
@@ -141,7 +176,7 @@ make image ARCH=amd64 # x86_64 image for UEFI PCs
 `ARCH` defaults to `arm64`, which runs with hardware acceleration on Apple Silicon. `amd64`
 is the target for real PCs and runs emulated (slowly) on an ARM host.
 
-Inside the shell: `status`, `net`, `agent run|ls|show|logs|stop`, `events`,
+Inside the shell: `status`, `net`, `agent run|ls|show|logs|stop`, `model ls|use|config`, `events`,
 `token create|ls|revoke`, `sh` (rescue shell), `reboot`, `poweroff`, `help`.
 
 The API is forwarded to `https://127.0.0.1:41051` on the host.
@@ -156,7 +191,7 @@ to `/data` between runs.
 | M0 Workspace repaired, tested | Done |
 | M1 Boots to a console shell (QEMU, arm64 and amd64) | Done |
 | M2 Control plane, sandboxed agents, event bus | Done |
-| M3 Inference service, model aliases and switching | Planned |
+| M3 Inference service, model aliases and switching | In progress: router, aliases, switching and metrics done; local model server, Anthropic provider and agent tool loop to do |
 | M4 Persistent semantic store | Planned |
 | M5 Interoperation with other AI systems (MCP, A2A) | Planned |
 | M6 SSH, phone web app, voice and image | Planned |

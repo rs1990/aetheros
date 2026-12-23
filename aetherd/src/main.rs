@@ -14,6 +14,7 @@
 mod api;
 mod auth;
 mod events;
+mod infer;
 mod manifest;
 mod proxy;
 
@@ -110,7 +111,14 @@ async fn serve() -> Result<(), String> {
     );
     let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
     let (tls, fingerprint) = auth::tls_config(&secrets, hostname.trim())?;
+    let infer = infer::Inference::load(
+        bus.clone(),
+        data_dir.join("etc/models.toml"),
+        secrets.join("providers"),
+        hostname.trim().to_owned(),
+    )?;
     let app = api::App {
+        infer: Arc::new(infer),
         agents: agents.clone(),
         bus: bus.clone(),
         auth,

@@ -5,15 +5,18 @@ edition.workspace = true
 
 [dependencies]
 axum        = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
-hyper       = { version = "1", features = ["http1", "server"] }
-hyper-util  = { version = "0.1", features = ["tokio", "server", "server-auto", "service"] }
+hyper       = { version = "1", features = ["http1", "server", "client"] }
+hyper-util  = { version = "0.1", features = ["tokio", "server", "server-auto", "service", "client-legacy", "http1"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["ring", "http1", "tls12"] }
+http-body   = "1"
+aether-core = { workspace = true }
 tokio       = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "fs", "process", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls      = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rcgen       = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 serde       = { workspace = true }
 serde_json  = "1"
-toml        = { version = "0.8", default-features = false, features = ["parse"] }
+toml        = { version = "0.8", default-features = false, features = ["parse", "display"] }
 sha2        = "0.10"
 getrandom   = "0.2"
 

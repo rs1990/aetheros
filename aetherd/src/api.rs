@@ -10,7 +10,18 @@
 //!   GET    /v1/events?after=SEQ&limit=N
 //!   GET    /v1/events/stream?after=SEQ      WebSocket, one event per message
 //!
+//! Inference (OpenAI-compatible, so other systems can use this machine as
+//! a model backend):
+//!   POST   /v1/chat/completions  `model` is an alias or a model name;
+//!                                header `x-aether-priority`:
+//!                                interactive | normal (default) | background
+//!   GET    /v1/models            aliases and models, in OpenAI list form
+//!   GET    /v1/inference         providers, models and aliases
+//!   PUT    /v1/inference/aliases/{alias}   body: {"models": ["...", ...]}
+//!
 //! Local socket only:
+//!   PUT    /v1/inference/config            body: registry (TOML)
+//!   PUT    /v1/inference/secrets/{name}    body: the provider key
 //!   GET    /v1/tokens
 //!   POST   /v1/tokens            body: {"label": "..."}
 //!   DELETE /v1/tokens/{label}
@@ -18,12 +29,15 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::DefaultBodyLimit;
 use axum::extract::{Path, Query, Request, State};
+use axum::http::HeaderMap;
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -32,7 +46,10 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::agents::{AgentError, Agents};
 use crate::auth::Auth;
 use crate::events::EventBus;
+use crate::infer::registry::Registry;
+use crate::infer::{Caller, Inference, MAX_REQUEST_BYTES};
 use crate::manifest::Manifest;
+use aether_core::scheduler::TaskPriority;
 
 /// Most events returned by one `/v1/events` call.
 const MAX_EVENT_PAGE: usize = 1000;
@@ -43,6 +60,7 @@ const MAX_LOG_BYTES: u64 = 1 << 20;
 pub struct App {
     pub agents: Arc<Agents>,
     pub bus: Arc<EventBus>,
+    pub infer: Arc<Inference>,
     pub auth: Arc<Auth>,
     pub started: Instant,
     pub tls_fingerprint: Arc<str>,
@@ -56,6 +74,10 @@ fn common_routes() -> Router<App> {
         .route("/v1/agents/{name}/logs", get(agent_logs))
         .route("/v1/events", get(events))
         .route("/v1/events/stream", get(event_stream))
+        .route("/v1/chat/completions", post(chat).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)))
+        .route("/v1/models", get(list_models))
+        .route("/v1/inference", get(inference_config))
+        .route("/v1/inference/aliases/{alias}", put(set_alias))
 }
 
 /// Routes for the local Unix socket: everything, no token.
@@ -63,6 +85,8 @@ pub fn local_router(app: App) -> Router {
     common_routes()
         .route("/v1/tokens", get(list_tokens).post(create_token))
         .route("/v1/tokens/{label}", delete(revoke_token))
+        .route("/v1/inference/config", put(set_inference_config))
+        .route("/v1/inference/secrets/{name}", put(set_secret))
         .with_state(app)
 }
 
@@ -257,6 +281,89 @@ async fn stream_events(mut socket: WebSocket, app: App, after: Option<u64>) {
                 Some(Ok(_)) => {} // clients have nothing to say on this stream
             },
         }
+    }
+}
+
+/// Errors on the inference routes use the OpenAI error shape, which is
+/// what clients of this endpoint expect.
+fn openai_error(status: StatusCode, message: impl Into<String>) -> Response {
+    let kind = if status.is_client_error() { "invalid_request_error" } else { "api_error" };
+    (status, Json(json!({ "error": { "message": message.into(), "type": kind } }))).into_response()
+}
+
+async fn chat(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    let priority = match headers.get("x-aether-priority").map(|v| v.as_bytes()) {
+        None | Some(b"normal") => TaskPriority::NpuInfer,
+        Some(b"interactive") => TaskPriority::RealTime,
+        Some(b"background") => TaskPriority::Background,
+        Some(_) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "x-aether-priority must be interactive, normal or background",
+            )
+        }
+    };
+    match app.infer.chat(Caller { agent: None, priority }, body).await {
+        Ok(response) => response.into_response(),
+        Err(e) => openai_error(e.status, e.message),
+    }
+}
+
+async fn list_models(State(app): State<App>) -> Json<Value> {
+    let registry = app.infer.registry();
+    let entry =
+        |id: &String, owner: &str| json!({ "id": id, "object": "model", "owned_by": owner });
+    let data: Vec<Value> = registry
+        .aliases
+        .keys()
+        .map(|id| entry(id, "alias"))
+        .chain(registry.models.iter().map(|(id, model)| entry(id, &model.provider)))
+        .collect();
+    Json(json!({ "object": "list", "data": data }))
+}
+
+async fn inference_config(State(app): State<App>) -> Json<Value> {
+    // Providers name their key file; key values are never part of the registry.
+    Json(json!(*app.infer.registry()))
+}
+
+#[derive(Deserialize)]
+struct AliasBody {
+    models: Vec<String>,
+}
+
+async fn set_alias(
+    State(app): State<App>,
+    Path(alias): Path<String>,
+    Json(body): Json<AliasBody>,
+) -> Response {
+    match app.infer.set_alias(&alias, body.models.clone()) {
+        Ok(()) => Json(json!({ "alias": alias, "models": body.models })).into_response(),
+        Err(e) => error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn set_inference_config(State(app): State<App>, body: String) -> Response {
+    let registry = match Registry::parse(&body) {
+        Ok(registry) => registry,
+        Err(e) => return error(StatusCode::BAD_REQUEST, format!("configuration: {e}")),
+    };
+    match app.infer.set_registry(registry) {
+        Ok(()) => {
+            app.bus.emit("model.config_replaced", None, Value::Null);
+            Json(json!(*app.infer.registry())).into_response()
+        }
+        Err(e) => error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn set_secret(State(app): State<App>, Path(name): Path<String>, body: String) -> Response {
+    match app.infer.set_secret(&name, &body) {
+        Ok(()) => {
+            app.bus.emit("secret.set", None, json!({ "name": name }));
+            Json(json!({ "stored": name })).into_response()
+        }
+        Err(e) => error(StatusCode::BAD_REQUEST, e),
     }
 }
 

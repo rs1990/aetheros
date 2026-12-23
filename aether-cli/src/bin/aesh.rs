@@ -11,6 +11,7 @@ const HELP: &str = "\
 commands:
   status     host, kernel, uptime, memory, control plane
   agent      run <manifest> | ls | show <name> | logs <name> | stop <name>
+  model      ls | use <alias> <model>... | config <file>
   events     recent events (--after SEQ, --limit N)
   token      create <label> | ls | revoke <label>
   net        network addresses
@@ -47,7 +48,7 @@ fn main() {
             other => {
                 let words: Vec<&str> = other.split_ascii_whitespace().collect();
                 match words[0] {
-                    "agent" | "events" | "token" => run(CLIENT, &words),
+                    "agent" | "model" | "events" | "token" => run(CLIENT, &words),
                     _ => println!("unknown command '{other}' (type 'help')"),
                 }
             }

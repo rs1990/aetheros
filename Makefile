@@ -4,6 +4,7 @@
 #   make test             unit tests, lint, and boot test
 #   make test-boot        boot test only
 #   make test-agents      control plane and sandbox test only
+#   make test-infer       inference router test only
 # Needs: rustup, zig and cargo-zigbuild, docker, qemu.
 ARCH ?= arm64
 
@@ -20,7 +21,7 @@ BINS  := aether-init aesh aether aetherd
 # aetherd's TLS library contains C and assembly; zig cross-compiles it.
 PKGS  := -p aether-init -p aether-cli -p aetherd
 
-.PHONY: bins image run test test-unit test-boot test-agents clean
+.PHONY: bins image run test test-unit test-boot test-agents test-infer clean
 
 bins:
 	cargo zigbuild --release --locked --target $(TRIPLE) $(PKGS)
@@ -48,7 +49,10 @@ test-boot:
 test-agents:
 	python3 tests/agents.py $(ARCH) $(IMAGE)
 
-test: test-unit test-boot test-agents
+test-infer:
+	python3 tests/infer.py $(ARCH) $(IMAGE)
+
+test: test-unit test-boot test-agents test-infer
 
 clean:
 	cargo clean
