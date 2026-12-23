@@ -92,12 +92,14 @@ to `/data` between runs.
 |---|---|
 | M0 Workspace repaired, tested | Done |
 | M1 Boots to a console shell (QEMU, arm64 and amd64) | Done |
-| M2 Control plane and sandboxed agents | Planned |
-| M3 Inference service (local and remote) | Planned |
+| M2 Control plane, sandboxed agents, event bus | Planned |
+| M3 Inference service, model aliases and switching | Planned |
 | M4 Persistent semantic store | Planned |
-| M5 SSH, phone web app, voice and image | Planned |
-| M6 Cluster | Planned |
-| M7 Real hardware, GPU, hardening | Planned |
+| M5 Interoperation with other AI systems (MCP, A2A) | Planned |
+| M6 SSH, phone web app, voice and image | Planned |
+| M7 Dashboard: performance, evals, live agent view | Planned |
+| M8 Distributed operation | Planned |
+| M9 Real hardware, GPU, hardening | Planned |
 
 Known limits today:
 

@@ -27,39 +27,103 @@ not representative). Image 429 MB (arm64) / 443 MB (amd64), of which 256 MB is t
 data partition.
 
 ## M2. aetherd and sandboxed agents
-- [ ] aetherd: Unix socket + HTTPS/WebSocket API, token auth, state in `/data`
+- [ ] aetherd: Unix-socket API, state in `/data` (network listener moves to M6)
 - [ ] Sandbox: namespaces, cgroup v2, seccomp, landlock, manifest
-- [ ] `aether` CLI: `agent run|ls|logs|stop`, `status`
-- [ ] Done: isolation, memory-limit and network-deny end-to-end test passes
+- [ ] Event bus: every agent start/stop, message, tool call and inference emits one structured
+      event (ids, parent id, timestamps, sizes). Bounded in-memory ring plus append-only log on
+      `/data`. This is the single source for the dashboard, evals and the agent graph
+- [ ] `aether` CLI: `agent run|ls|logs|stop`, `status`, `events`
+- [ ] Done: isolation, memory-limit and network-deny end-to-end test passes; events for the
+      test run can be read back in order
 
-## M3. Inference service
+## M3. Inference service and model switching
 - [ ] `llama-server` in image, managed by aetherd
 - [ ] Router: local + remote providers, allowlist, budget, priority queue
+- [ ] Model registry with aliases (`default`, `fast`, `vision`, `embed`). Agents name an alias,
+      never a model, so one change retargets every agent
+- [ ] Switching: `aether model ls|pull|use <alias> <model>`; takes effect on the next request,
+      no agent restart; new model is loaded before the old one is released; in-flight requests
+      finish on the old one; per-agent override; ordered fallback chain when a model is down
+- [ ] Per-request metrics on the event bus: queue wait, time to first token, tokens/s,
+      input/output tokens, cost, model, node
+- [ ] Inbound OpenAI-compatible endpoint so other systems can use AetherOS as a model backend
 - [ ] Secrets in `/data/secrets`
 - [ ] `aether-agent` tool loop
-- [ ] Done: local-model agent task, remote-provider agent task, priority queue test
+- [ ] Done: local-model agent task, remote-provider agent task, priority queue test, and a
+      default-model switch under load with no failed request
 
 ## M4. Persistent semantic store
 - [ ] SQLite persistence, embeddings via inference service
+- [ ] Each entry records which embedding model produced it; changing the `embed` alias
+      re-embeds in the background at low priority, and search uses only matching vectors
 - [ ] Pressure-gated retention with hysteresis
 - [ ] FUSE at `/aether/fs`, `aether store put|get|search`
-- [ ] Done: survives reboot, namespace permission refused, FUSE works
+- [ ] Done: survives reboot, namespace permission refused, FUSE works, embed-model switch
+      completes with search working throughout
 
-## M5. Interaction
+## M5. Interoperation with other AI systems
+- [ ] MCP client: agents use external MCP servers as tools, gated by the agent manifest
+- [ ] MCP server: AetherOS exposes its agents, store and status to external AI clients
+- [ ] A2A (Agent2Agent): publish agent cards, accept tasks from and delegate tasks to
+      external agent systems
+- [ ] All inbound interop goes through one authenticated gateway with per-peer tokens, scopes
+      and rate limits; all traffic lands on the event bus
+- [ ] Done: an external MCP client lists and calls an AetherOS agent; an AetherOS agent calls
+      a tool on an external MCP server; an A2A task round-trips; an unauthorised peer is refused
+
+## M6. Interaction
+- [ ] HTTPS/WebSocket listener, token auth, QR pairing
 - [ ] `aesh` natural language via operator agent
 - [ ] SSH (key-only)
-- [ ] PWA: chat, agents, logs, store, status, QR pairing
+- [ ] Web app shell (phone and desktop): chat, agents, logs, store, status, model picker
 - [ ] Voice (whisper.cpp, piper), image input
 - [ ] Done: phone flow + headless browser test
 
-## M6. Cluster
-- [ ] UDP transport, mDNS discovery, cluster key
-- [ ] Capability advertisement, remote inference placement
-- [ ] Done: two-node QEMU test with failover
+## M7. Dashboard: performance, evals, live agent view
+One static web bundle served by aetherd, no external dependencies, no separate metrics stack.
+- [ ] Metrics store: in-memory rings at 1 s resolution, downsampled history in SQLite
+      (1 min, 1 h); fed only from the event bus and `/proc`, `/sys`
+- [ ] System view: CPU, RAM, GPU memory and utilisation, disk, network, memory-pressure level,
+      per node
+- [ ] Inference view: requests/s, queue wait, time to first token, tokens/s, p50/p95 latency,
+      context-window pressure, cost, broken down by model, agent and node
+- [ ] Eval harness: suites as files in `/data/evals` (tasks plus checkers: exact, regex, JSON
+      schema, tool-call validity, model-graded). Runs at background priority so interactive
+      work is not slowed. `aether eval run <suite> --model <m>`
+- [ ] Eval view: pass rate, score, latency and cost per suite and model over time; side-by-side
+      comparison of two models; "make default" from the comparison
+- [ ] Live agent view: agents as nodes grouped by node and phase, edges for hand-offs, moving
+      markers for messages and tool calls as they happen, state per agent (idle, thinking,
+      tool, waiting on human, failed), model and token use on each node, timeline and
+      communications log, replay of a past run from the event log. Original implementation
+      in the style of TheJacksonCode/Agent-Architecture, driven by real events, not simulated
+- [ ] Done: headless browser test sees a running multi-agent task appear in the graph with
+      correct edges and counts; an eval suite run shows up with matching numbers; dashboard
+      open costs under 2% CPU on the node
 
-## M7. Real hardware and efficiency
+## M8. Distributed operation
+- [ ] UDP gossip transport, mDNS discovery, cluster key
+- [ ] Nodes advertise CPU, RAM, GPU, loaded models and current load
+- [ ] Placement: route each request to the node that already has the model loaded and the
+      shortest queue; fall back by latency; local-first when equal
+- [ ] Model distribution: content-addressed model files fetched node-to-node, so a model is
+      downloaded from the internet once per cluster
+- [ ] Agents can be started on a named node or "any"; events from all nodes merge into one
+      ordered stream for the dashboard
+- [ ] Cluster-wide model aliases: one `aether model use` changes the default everywhere
+- [ ] Done: two-node QEMU test: discovery, remote inference placement, model fetched from the
+      peer, failover when a node dies, both nodes visible in the dashboard
+
+## M9. Real hardware and efficiency
 - [ ] `make usb`, install-to-disk
 - [ ] GPU inference (Vulkan, optional Nvidia variant)
 - [ ] Trimmed kernel, boot-time and idle-RAM budgets
-- [ ] Hardening: firewall, signed A/B updates, optional dm-verity
+- [ ] Hardening: console login, firewall, signed A/B updates, optional dm-verity
 - [ ] Done: physical x86_64 boot, measurements recorded
+
+## Efficiency rules (apply to every milestone)
+- One daemon, one event stream, one web bundle. No sidecar stacks.
+- One copy of a model per node, shared by all agents; aliases instead of per-agent models.
+- Background work (evals, re-embedding, indexing) runs below interactive work in the scheduler.
+- Bounded buffers everywhere; history is downsampled, never unbounded.
+- Every efficiency claim gets a measured number in a test before it is called done.
