@@ -10,6 +10,8 @@
 set -euo pipefail
 
 ARCH="$1"
+# Size of the data partition: model files live there.
+DATA_MB="${2:-1024}"
 case "$ARCH" in
     amd64) EFI_ARCH=x64;  BOOT_NAME=BOOTX64.EFI;  SERIAL=ttyS0,115200 ;;
     arm64) EFI_ARCH=aa64; BOOT_NAME=BOOTAA64.EFI; SERIAL=ttyAMA0 ;;
@@ -25,7 +27,6 @@ INITRD_MODULES="virtio_pci virtio_blk virtio_scsi nvme ahci sd_mod
                 xhci_pci ehci_pci usb_storage uas sdhci_pci sdhci_acpi mmc_block
                 squashfs"
 
-DATA_MB=256
 ROOT=/rootfs
 WORK=/work
 OUT=/out
@@ -51,6 +52,7 @@ install -m 0755 /bins/aether-init "$ROOT/usr/sbin/aether-init"
 install -m 0755 /bins/aesh "$ROOT/usr/bin/aesh"
 install -m 0755 /bins/aether "$ROOT/usr/bin/aether"
 install -m 0755 /bins/aetherd "$ROOT/usr/sbin/aetherd"
+install -m 0755 /bins/llama-server "$ROOT/usr/bin/llama-server"
 chmod 0755 "$ROOT/etc/aether/udhcpc.sh"
 mkdir -p "$ROOT/data"
 # The root is read-only; files that change at runtime live in /run.
@@ -123,7 +125,7 @@ size=${DATA_MB}MiB, type=L, name="aether-data"
 PARTS
 dd if="$WORK/esp.img"  of="$IMG" bs=1M seek=1 conv=notrunc status=none
 dd if="$WORK/root.img" of="$IMG" bs=1M seek=$(( 1 + ESP_MB )) conv=notrunc status=none
-dd if="$WORK/data.img" of="$IMG" bs=1M seek=$(( 1 + ESP_MB + ROOT_MB )) conv=notrunc status=none
+dd if="$WORK/data.img" of="$IMG" bs=1M seek=$(( 1 + ESP_MB + ROOT_MB )) conv=notrunc,sparse status=none
 
 # Fail the build if the table does not match where the data was written.
 sfdisk -d "$IMG" | grep -q "start= *$(( (1 + ESP_MB) * 2048 )),.*aether-root"
@@ -136,6 +138,8 @@ sfdisk -d "$IMG" | grep -q "start= *$(( (1 + ESP_MB + ROOT_MB) * 2048 )),.*aethe
     echo "initrd_modules=$(wc -l < "$I/etc/aether/modules.list")"
     echo "uki_mb=$(mib "$WORK/$BOOT_NAME")"
     echo "root_mb=$ROOT_MB"
+    echo "data_mb=$DATA_MB"
+    echo "system_mb=$(( ESP_MB + ROOT_MB ))"
     echo "image_mb=$(mib "$IMG")"
 } > "$OUT/aether-$ARCH.manifest"
 cat "$OUT/aether-$ARCH.manifest"

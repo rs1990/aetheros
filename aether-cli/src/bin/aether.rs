@@ -23,6 +23,8 @@ usage: aether <command>
   model ls                       aliases, models and providers
   model use <alias> <model>...   point an alias at a model (extra models are fallbacks)
   model config <file.toml>       replace the model configuration
+  model pull <url> [name] [sha256]   download a model file for local use
+  model files                    model files on this machine, and which are loaded
   secret set <name>              store a provider key, read from standard input
   token create <label>           create an API token (shown once)
   token ls                       list token labels
@@ -104,6 +106,24 @@ fn run(args: &[&str]) -> Result<String, String> {
             let reply = json_call("PUT", "/v1/inference/config", Some(&config))?;
             Ok(format_models(&reply))
         }
+        ["model", "pull", url, rest @ ..] if rest.len() <= 2 => {
+            let mut body = json!({ "url": url });
+            if let Some(name) = rest.first() {
+                body["name"] = json!(name);
+            }
+            if let Some(sha256) = rest.get(1) {
+                body["sha256"] = json!(sha256);
+            }
+            let reply =
+                json_call("POST", "/v1/inference/models", Some(body.to_string().as_bytes()))?;
+            Ok(format!(
+                "{}  {}  sha256 {}\n",
+                text(&reply["name"]),
+                megabytes(&reply["bytes"]),
+                text(&reply["sha256"])
+            ))
+        }
+        ["model", "files"] => Ok(format_local(&json_call("GET", "/v1/inference/local", None)?)),
         ["secret", "set", name] => {
             // Read from standard input so the key never appears in a
             // command line or shell history.
@@ -230,6 +250,29 @@ fn describe_state(agent: &Value) -> String {
         (Some(reason), None) => reason.to_owned(),
         _ => text(&agent["state"]).to_owned(),
     }
+}
+
+fn megabytes(bytes: &Value) -> String {
+    format!("{} MB", bytes.as_u64().unwrap_or(0).div_ceil(1_000_000))
+}
+
+fn format_local(status: &Value) -> String {
+    let list = |key: &str| status[key].as_array().cloned().unwrap_or_default();
+    let mut out = String::from("FILES\n");
+    for file in list("files") {
+        out.push_str(&format!("  {}  {}\n", text(&file["name"]), megabytes(&file["bytes"])));
+    }
+    out.push_str("LOADED\n");
+    for model in list("loaded") {
+        out.push_str(&format!(
+            "  {} ({}) on {}, idle {} s\n",
+            text(&model["model"]),
+            text(&model["file"]),
+            text(&model["provider"]),
+            model["idle_s"].as_u64().unwrap_or(0)
+        ));
+    }
+    out
 }
 
 fn format_models(registry: &Value) -> String {

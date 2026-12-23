@@ -77,6 +77,7 @@ fn common_routes() -> Router<App> {
         .route("/v1/chat/completions", post(chat).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)))
         .route("/v1/models", get(list_models))
         .route("/v1/inference", get(inference_config))
+        .route("/v1/inference/local", get(local_models))
         .route("/v1/inference/aliases/{alias}", put(set_alias))
 }
 
@@ -87,6 +88,7 @@ pub fn local_router(app: App) -> Router {
         .route("/v1/tokens/{label}", delete(revoke_token))
         .route("/v1/inference/config", put(set_inference_config))
         .route("/v1/inference/secrets/{name}", put(set_secret))
+        .route("/v1/inference/models", post(pull_model))
         .with_state(app)
 }
 
@@ -364,6 +366,31 @@ async fn set_secret(State(app): State<App>, Path(name): Path<String>, body: Stri
             Json(json!({ "stored": name })).into_response()
         }
         Err(e) => error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn local_models(State(app): State<App>) -> Json<Value> {
+    Json(app.infer.local.status())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PullBody {
+    url: String,
+    /// File name to store it under; defaults to the last part of the URL.
+    name: Option<String>,
+    sha256: Option<String>,
+}
+
+async fn pull_model(State(app): State<App>, Json(body): Json<PullBody>) -> Response {
+    let from_url = || {
+        let path = body.url.split(['?', '#']).next().unwrap_or("");
+        path.rsplit('/').next().unwrap_or("").to_owned()
+    };
+    let name = body.name.clone().unwrap_or_else(from_url);
+    match app.infer.local.pull(&body.url, &name, body.sha256.as_deref()).await {
+        Ok(summary) => Json(summary).into_response(),
+        Err((status, message)) => error(status, message),
     }
 }
 

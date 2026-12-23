@@ -71,21 +71,31 @@ Differences from the plan, and what is left for later milestones:
   per-token permissions, rate limit on failed tokens.
 
 ## M3. Inference service and model switching
-- [ ] `llama-server` in image, managed by aetherd
+- [x] `llama-server` (llama.cpp, pinned commit, built from source in the image build) in
+      the image, managed by aetherd: started on first use, unprivileged, loopback only,
+      restarted after a crash, unloaded when idle
+- [ ] Unload a local model under memory pressure (today: idle time only)
+      Measured 2026-12-24, arm64 VM (2 CPUs, 2 GB), Qwen2.5-0.5B-Instruct Q4_K_M (491 MB):
+      load 0.5-0.7 s, first answer 1.2-1.5 s including the load, then 0.3 s; 51-56
+      tokens/s on short answers; about 260 MiB while loaded, all returned after unload;
+      correct tool call in 5 of 5 attempts (two runs). System part of the image 182 MB
+      (was 173 MB before the 18 MB model server); data partition now 1024 MB.
 - [x] Router for OpenAI-compatible providers (remote services, or a model server on the
       network), with a per-provider concurrency limit and a priority queue
       (interactive > agent > background, oldest first)
 - [x] Router: Anthropic provider (raw HTTP, translation in `infer/anthropic.rs`; tested
       against a stand-in service)
 - [ ] Anthropic provider checked against the real API (needs the user's key in the VM)
-- [ ] Router: managed local provider; per-agent allowlist and budget
+- [x] Router: managed local provider (`kind = "local"`)
+- [ ] Router: per-agent allowlist and budget
 - [x] Model registry with aliases (any name; `default`, `fast`, `vision`, `embed` by
       convention). Callers name an alias, never a model, so one change retargets everyone
 - [x] Switching: `aether model ls|use <alias> <model>...|config <file>`; takes effect on the
       next request, nothing restarted; in-flight requests finish on the old model; ordered
       fallback chain when a model is down, overloaded or rate-limited
-- [ ] Switching: `aether model pull`; new local model loaded before the old one is released;
-      per-agent override
+- [x] Switching: `aether model pull <url> [name] [sha256]`; new local model loaded before
+      the old one is released
+- [ ] Switching: per-agent override
 - [x] Per-request metrics on the event bus: queue wait, time to first byte, tokens/s,
       input/output tokens, cost, model, provider, node, priority
 - [x] Inbound OpenAI-compatible endpoint (`POST /v1/chat/completions`, `GET /v1/models`) so

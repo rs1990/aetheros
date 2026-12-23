@@ -20,6 +20,15 @@
 //! input_cost = 0.0                      # optional, USD per million tokens
 //! output_cost = 0.0
 //!
+//! [providers.here]                      # a model file on this machine, served by
+//! kind = "local"                        # a model server aetherd starts on demand
+//! context = 4096                        # optional: tokens of context per request
+//! idle_unload_s = 600                   # optional: unload after this long unused (0 = never)
+//!
+//! [models.tiny]
+//! provider = "here"
+//! name = "qwen2.5-0.5b-instruct-q4_k_m.gguf"   # file in /data/models
+//!
 //! [aliases]
 //! default = ["small"]
 //! ```
@@ -43,13 +52,17 @@ pub enum Kind {
     Openai,
     /// The Anthropic Messages API; requests and replies are translated.
     Anthropic,
+    /// Model files on this machine. One model is loaded at a time per
+    /// provider; asking for another loads it, then releases the first.
+    Local,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Provider {
     pub kind: Kind,
-    /// Without a trailing slash, e.g. `https://host/v1`.
+    /// Without a trailing slash, e.g. `https://host/v1`. Not used by `local`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub base_url: String,
     /// Name of the key file under `/data/secrets/providers`, if a key is needed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -57,6 +70,20 @@ pub struct Provider {
     /// Requests sent to this provider at once; the rest wait in priority order.
     #[serde(default = "default_concurrency")]
     pub max_concurrent: u32,
+    /// `local` only: context length per request, in tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<u32>,
+    /// `local` only: seconds unused before the model is unloaded; 0 keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_unload_s: Option<u32>,
+}
+
+pub const DEFAULT_CONTEXT: u32 = 4096;
+pub const DEFAULT_IDLE_UNLOAD_S: u32 = 600;
+
+/// File names accepted for local models.
+pub fn valid_model_file(name: &str) -> bool {
+    valid_id(name) && name.len() > ".gguf".len() && name.ends_with(".gguf")
 }
 
 fn default_concurrency() -> u32 {
@@ -110,14 +137,37 @@ impl Registry {
                 return Err(format!("provider '{id}': invalid name"));
             }
             let url = &provider.base_url;
-            let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
-            let url_ok = rest.is_some_and(|r| !r.is_empty() && !r.starts_with('/'))
-                && !url.ends_with('/')
-                && !url.contains(|c: char| c.is_whitespace() || c == '?' || c == '#');
-            if !url_ok {
-                return Err(format!(
-                    "provider '{id}': base_url must be http(s)://host[/path] without a trailing slash"
-                ));
+            if provider.kind == Kind::Local {
+                if !url.is_empty() || provider.secret.is_some() {
+                    return Err(format!(
+                        "provider '{id}': a local provider has no base_url or secret"
+                    ));
+                }
+                if provider.context.is_some_and(|c| !(256..=1_048_576).contains(&c)) {
+                    return Err(format!(
+                        "provider '{id}': context must be between 256 and 1048576"
+                    ));
+                }
+                if provider.max_concurrent > 16 {
+                    return Err(format!(
+                        "provider '{id}': a local provider allows at most 16 at once"
+                    ));
+                }
+            } else {
+                let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
+                let url_ok = rest.is_some_and(|r| !r.is_empty() && !r.starts_with('/'))
+                    && !url.ends_with('/')
+                    && !url.contains(|c: char| c.is_whitespace() || c == '?' || c == '#');
+                if !url_ok {
+                    return Err(format!(
+                        "provider '{id}': base_url must be http(s)://host[/path] without a trailing slash"
+                    ));
+                }
+                if provider.context.is_some() || provider.idle_unload_s.is_some() {
+                    return Err(format!(
+                        "provider '{id}': context and idle_unload_s apply to local providers only"
+                    ));
+                }
             }
             if provider.secret.as_deref().is_some_and(|s| !valid_id(s)) {
                 return Err(format!("provider '{id}': invalid secret name"));
@@ -130,8 +180,13 @@ impl Registry {
             if !valid_id(id) {
                 return Err(format!("model '{id}': invalid name"));
             }
-            if !self.providers.contains_key(&model.provider) {
+            let Some(provider) = self.providers.get(&model.provider) else {
                 return Err(format!("model '{id}': unknown provider '{}'", model.provider));
+            };
+            if provider.kind == Kind::Local && !valid_model_file(&model.name) {
+                return Err(format!(
+                    "model '{id}': name must be a .gguf file name (letters, digits, '-', '_', '.')"
+                ));
             }
             if model.name.is_empty() {
                 return Err(format!("model '{id}': name must not be empty"));
@@ -299,6 +354,22 @@ mod tests {
                 "unknown field",
             ),
             ("[models.m]\nprovider = \"ghost\"\nname = \"x\"", "unknown provider"),
+            ("[providers.p]\nkind = \"local\"\nbase_url = \"http://h\"", "local with a url"),
+            ("[providers.p]\nkind = \"local\"\nsecret = \"k\"", "local with a key"),
+            ("[providers.p]\nkind = \"local\"\ncontext = 10", "tiny context"),
+            ("[providers.p]\nkind = \"local\"\nmax_concurrent = 17", "too many at once"),
+            (
+                "[providers.p]\nkind = \"openai\"\nbase_url = \"http://h\"\ncontext = 4096",
+                "context on a remote provider",
+            ),
+            (
+                "[providers.p]\nkind = \"local\"\n[models.m]\nprovider = \"p\"\nname = \"../x.gguf\"",
+                "path in a model file name",
+            ),
+            (
+                "[providers.p]\nkind = \"local\"\n[models.m]\nprovider = \"p\"\nname = \"x.bin\"",
+                "not a gguf file",
+            ),
             ("[aliases]\ndefault = [\"ghost\"]", "unknown model"),
             ("[aliases]\ndefault = []", "empty chain"),
             ("nonsense = 1", "unknown table"),
@@ -306,6 +377,15 @@ mod tests {
         for (text, why) in cases {
             assert!(Registry::parse(text).is_err(), "should reject: {why}");
         }
+        let local = "[providers.p]\nkind = \"local\"\nidle_unload_s = 0\n\
+                     [models.m]\nprovider = \"p\"\nname = \"x-1.Q4.gguf\"";
+        let parsed = Registry::parse(local).unwrap();
+        assert_eq!(
+            Registry::parse(&parsed.to_toml()).unwrap(),
+            parsed,
+            "local provider round-trips"
+        );
+        assert!(!parsed.to_toml().contains("base_url"));
         let bad_model = format!("{provider}[models.m]\nprovider = \"p\"\nname = \"\"");
         assert!(Registry::parse(&bad_model).is_err(), "empty model name");
         let bad_cost =

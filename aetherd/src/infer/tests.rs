@@ -119,6 +119,14 @@ impl Drop for Rig {
     }
 }
 
+fn local_config(dir: &std::path::Path) -> local::Config {
+    local::Config {
+        binary: dir.join("fake-llama-server"),
+        models_dir: dir.join("models"),
+        log: dir.join("llama-server.log"),
+    }
+}
+
 fn rig(test: &str, config: &str) -> Rig {
     let dir = std::env::temp_dir().join(format!("aether-infer-{test}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -130,6 +138,7 @@ fn rig(test: &str, config: &str) -> Rig {
         dir.join("models.toml"),
         dir.join("secrets"),
         "testnode".into(),
+        local_config(&dir),
     )
     .unwrap();
     Rig { infer: Arc::new(infer), bus, dir }
@@ -419,6 +428,7 @@ async fn configuration_changes_are_saved_and_survive_a_restart() {
         rig.dir.join("models.toml"),
         rig.dir.join("secrets"),
         "n".into(),
+        local_config(&rig.dir),
     )
     .unwrap();
     assert_eq!(reloaded.registry().aliases["default"], ["mb", "ma"]);
@@ -689,4 +699,245 @@ async fn anthropic_errors_and_fallbacks() {
     assert_eq!(status, 400);
     assert!(message.contains("`n` other than 1"), "{message}");
     assert_eq!(claude.seen.lock().unwrap().len(), sent_before);
+}
+
+/// Stand-in for the model server: answers `/health` and chat requests,
+/// naming the model file it was started with. The file's text sets its
+/// behaviour: `delay_ms=N` slows each answer, `die_after_first` makes it
+/// exit after one answer, `refuse_to_start` makes it exit at once.
+const FAKE_LLAMA: &str = r#"
+import json, os, sys, time, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+args = sys.argv[1:]
+model = args[args.index("--model") + 1]
+port = int(args[args.index("--port") + 1])
+behaviour = open(model).read()
+if "refuse_to_start" in behaviour:
+    sys.exit(3)
+delay = 0
+for word in behaviour.split():
+    if word.startswith("delay_ms="):
+        delay = int(word.split("=")[1]) / 1000
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def reply(self, body):
+        data = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def do_GET(self):
+        self.reply({"status": "ok"})
+    def do_POST(self):
+        self.rfile.read(int(self.headers["content-length"]))
+        time.sleep(delay)
+        self.reply({"choices": [{"message": {"role": "assistant",
+                    "content": "from " + os.path.basename(model)}}],
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 2},
+                    "argv": args})
+        if "die_after_first" in behaviour:
+            threading.Thread(target=lambda: (time.sleep(0.05), os._exit(0))).start()
+ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+"#;
+
+/// A rig with a `local` provider `here` (models `la` = a.gguf, `lb` = b.gguf)
+/// and the stand-in model server installed.
+fn local_rig(test: &str, provider_extra: &str, aliases: &str, files: &[(&str, &str)]) -> Rig {
+    use std::os::unix::fs::PermissionsExt;
+    let config = format!(
+        "[providers.here]\nkind = \"local\"\n{provider_extra}\n\
+         [models.la]\nprovider = \"here\"\nname = \"a.gguf\"\n\
+         [models.lb]\nprovider = \"here\"\nname = \"b.gguf\"\n\
+         [aliases]\n{aliases}\n"
+    );
+    let rig = rig(test, &config);
+    let python = std::process::Command::new("sh")
+        .args(["-c", "command -v python3"])
+        .output()
+        .expect("python3 is needed for this test");
+    let python = String::from_utf8(python.stdout).unwrap();
+    let script = rig.dir.join("fake-llama-server");
+    std::fs::write(&script, format!("#!{}\n{FAKE_LLAMA}", python.trim())).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(rig.dir.join("models")).unwrap();
+    for (name, behaviour) in files {
+        std::fs::write(rig.dir.join("models").join(name), behaviour).unwrap();
+    }
+    rig
+}
+
+fn count(bus: &EventBus, kind: &str) -> usize {
+    kinds(bus).iter().filter(|k| *k == kind).count()
+}
+
+#[tokio::test]
+async fn local_model_loads_on_first_use_and_stays_loaded() {
+    let rig = local_rig(
+        "local-load",
+        "max_concurrent = 2\ncontext = 1024",
+        "default = [\"la\"]",
+        &[("a.gguf", "")],
+    );
+    assert_eq!(rig.infer.local.status()["loaded"], json!([]));
+
+    let (status, body) = ask(&rig.infer, TaskPriority::NpuInfer, hello("default")).await;
+    assert_eq!(status, 200, "{body}");
+    let reply: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply["choices"][0]["message"]["content"], "from a.gguf");
+    // The server got the per-request context times the parallel requests.
+    let argv: Vec<&str> =
+        reply["argv"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
+    let after = |flag: &str| argv[argv.iter().position(|a| *a == flag).unwrap() + 1];
+    assert_eq!(
+        (after("--ctx-size"), after("--parallel"), after("--host")),
+        ("2048", "2", "127.0.0.1")
+    );
+
+    ask(&rig.infer, TaskPriority::NpuInfer, hello("default")).await;
+    assert_eq!(kinds(&rig.bus), ["model.loaded", "inference.completed", "inference.completed"]);
+    let status = rig.infer.local.status();
+    assert_eq!(status["loaded"][0]["model"], "la");
+    assert_eq!(status["files"], json!([{ "name": "a.gguf", "bytes": 0 }]));
+
+    rig.infer.local.unload_all();
+    assert_eq!(rig.infer.local.status()["loaded"], json!([]));
+}
+
+#[tokio::test]
+async fn switching_local_models_lets_running_requests_finish() {
+    let rig = local_rig(
+        "local-switch",
+        "",
+        "default = [\"la\"]",
+        &[("a.gguf", "delay_ms=1500"), ("b.gguf", "")],
+    );
+    let slow = {
+        let infer = rig.infer.clone();
+        tokio::spawn(async move { ask(&infer, TaskPriority::NpuInfer, hello("default")).await })
+    };
+    // Wait until the slow request is running on the first model.
+    while count(&rig.bus, "model.loaded") == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    rig.infer.set_alias("default", vec!["lb".into()]).unwrap();
+    let (status, body) = ask(&rig.infer, TaskPriority::NpuInfer, hello("default")).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("from b.gguf"), "{body}");
+    // The first model stays loaded for as long as its request is running.
+    // (Checked only if that request is still running: loading the second
+    // model can take longer than the request on a busy machine.)
+    let unloaded = count(&rig.bus, "model.unloaded");
+    if !slow.is_finished() {
+        assert_eq!(unloaded, 0);
+    }
+
+    let (status, body) = slow.await.unwrap();
+    assert_eq!(status, 200);
+    assert!(body.contains("from a.gguf"), "{body}");
+    assert_eq!(count(&rig.bus, "model.unloaded"), 1, "released once its last request ended");
+    assert_eq!(rig.infer.local.status()["loaded"][0]["model"], "lb");
+    assert_eq!(count(&rig.bus, "inference.failed"), 0);
+}
+
+#[tokio::test]
+async fn idle_local_model_is_unloaded_and_loads_again() {
+    let rig = local_rig("local-idle", "idle_unload_s = 1", "default = [\"la\"]", &[("a.gguf", "")]);
+    ask(&rig.infer, TaskPriority::NpuInfer, hello("default")).await;
+    assert_eq!(rig.infer.local.status()["loaded"].as_array().unwrap().len(), 1);
+    tokio::time::sleep(Duration::from_millis(2600)).await;
+    assert_eq!(rig.infer.local.status()["loaded"], json!([]));
+    assert_eq!(count(&rig.bus, "model.unloaded"), 1);
+
+    let (status, _) = ask(&rig.infer, TaskPriority::NpuInfer, hello("default")).await;
+    assert_eq!(status, 200);
+    assert_eq!(count(&rig.bus, "model.loaded"), 2);
+}
+
+#[tokio::test]
+async fn local_model_failures_are_reported_and_recovered_from() {
+    let rig = local_rig(
+        "local-fail",
+        "",
+        "default = [\"la\"]\nbroken = [\"lb\"]",
+        &[("a.gguf", "die_after_first")],
+    );
+    // No such file: nothing is started, and the caller is told what to do.
+    let (status, message) = ask(&rig.infer, TaskPriority::NpuInfer, hello("broken")).await;
+    assert_eq!(status, 502);
+    assert!(message.contains("aether model pull"), "{message}");
+
+    // A server that will not start is reported, not waited for.
+    std::fs::write(rig.dir.join("models/b.gguf"), "refuse_to_start").unwrap();
+    let (status, message) = ask(&rig.infer, TaskPriority::NpuInfer, hello("broken")).await;
+    assert_eq!(status, 502);
+    assert!(message.contains("stopped while loading"), "{message}");
+
+    // A server that dies between requests is started again.
+    for _ in 0..2 {
+        let (status, body) = ask(&rig.infer, TaskPriority::NpuInfer, hello("default")).await;
+        assert_eq!(status, 200, "{body}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert_eq!(count(&rig.bus, "model.loaded"), 2);
+}
+
+#[tokio::test]
+async fn pull_downloads_checks_and_stores_a_model() {
+    use axum::routing::get;
+    let model = b"GGUF-pretend-model-bytes".to_vec();
+    let digest: String = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(&model).iter().map(|b| format!("{b:02x}")).collect()
+    };
+    let served = model.clone();
+    let app = Router::new()
+        .route("/moved", get(|| async { (StatusCode::FOUND, [("location", "/files/real.gguf")]) }))
+        .route("/files/real.gguf", get(move || async move { served.clone() }))
+        .route("/not-a-model", get(|| async { "<html>sign in</html>" }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let rig = local_rig("pull", "", "default = [\"la\"]", &[]);
+    let local = &rig.infer.local;
+    let models = rig.dir.join("models");
+
+    let summary = local.pull(&format!("{base}/moved"), "a.gguf", Some(&digest)).await.unwrap();
+    assert_eq!(summary, json!({ "name": "a.gguf", "bytes": model.len(), "sha256": digest }));
+    assert_eq!(std::fs::read(models.join("a.gguf")).unwrap(), model);
+
+    let wrong = "0".repeat(64);
+    let failures = [
+        (format!("{base}/moved"), "b.gguf", Some(wrong.as_str()), "checksum mismatch"),
+        (format!("{base}/not-a-model"), "b.gguf", None, "not a GGUF model"),
+        (format!("{base}/missing"), "b.gguf", None, "answered 404"),
+        (format!("{base}/moved"), "../b.gguf", None, "file name"),
+        (format!("{base}/moved"), "b.bin", None, "file name"),
+        (format!("{base}/moved"), "b.gguf", Some("abc"), "64 hexadecimal"),
+        ("file:///etc/passwd".to_owned(), "b.gguf", None, "http(s)"),
+    ];
+    for (url, name, sha256, expected) in failures {
+        let (_, message) = local.pull(&url, name, sha256).await.unwrap_err();
+        assert!(message.contains(expected), "{url} {name}: {message}");
+    }
+    // Failed downloads leave nothing behind.
+    let left: Vec<String> = std::fs::read_dir(&models)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(left, ["a.gguf"]);
+    assert_eq!(count(&rig.bus, "model.pulled"), 1);
+}
+
+#[tokio::test]
+async fn speed_of_a_complete_reply_counts_the_time_it_took_to_generate() {
+    let (a, url_a) = start_fake("a").await;
+    let rig = rig("speed", &two_providers(&url_a, &url_a, "[aliases]\ndefault = [\"ma\"]"));
+    a.delay_ms.store(50, Ordering::SeqCst);
+    ask(&rig.infer, TaskPriority::NpuInfer, hello("default")).await;
+    let rate = rig.bus.since(0, 10)[0].data["tokens_per_s"].as_f64().unwrap();
+    // 7 tokens that took at least 50 ms: at most 140 per second.
+    assert!(rate > 0.0 && rate <= 140.0, "{rate}");
 }

@@ -105,8 +105,13 @@ is one event on a single ordered stream, kept in memory and appended to
 | `GET /v1/agents/{name}/logs` | Recent output |
 | `POST /v1/chat/completions`, `GET /v1/models` | OpenAI-compatible inference |
 | `GET /v1/inference`, `PUT /v1/inference/aliases/{alias}` | Model configuration; switch an alias |
+| `GET /v1/inference/local` | Model files on the machine, and which are loaded |
 | `GET /v1/events?after=SEQ&limit=N` | Events after a sequence number |
 | `GET /v1/events/stream?after=SEQ` | WebSocket: history, then live events |
+
+Tokens are created on the machine itself (`aether token create <label>`) and cannot be
+managed over the network. Only their hashes are stored. A token grants full control of the
+machine's agents.
 
 ### Models
 
@@ -159,9 +164,37 @@ audio and `response_format: json_object` cannot be expressed; such a request ski
 model and tries the next in the chain. The model's reasoning is not included in replies.
 This path is tested against a stand-in service only; it has not yet run against the real API.
 
-Tokens are created on the machine itself (`aether token create <label>`) and cannot be
-managed over the network. Only their hashes are stored. A token grants full control of the
-machine's agents.
+### Models on the machine
+
+A `local` provider serves model files (GGUF) stored in `/data/models`, using a model server
+(`llama-server` from llama.cpp, built into the image) that the control plane starts on the
+first request. The server runs as an unprivileged user and listens on loopback only.
+
+```toml
+[providers.here]
+kind = "local"
+max_concurrent = 2                 # requests the model serves at once
+context = 4096                     # optional: tokens of context per request
+idle_unload_s = 600                # optional: unload when unused this long (0 = never)
+
+[models.tiny]
+provider = "here"
+name = "qwen2.5-0.5b-instruct-q4_k_m.gguf"
+
+[aliases]
+default = ["tiny", "opus"]         # local first, remote as fallback
+```
+
+```
+aether model pull <url> [name] [sha256]   # download; checksum verified if given
+aether model files                        # files present, models loaded
+```
+
+One model is loaded per local provider. Pointing an alias at another model of the same
+provider loads the new one first and then releases the old one; requests already running
+finish on the old model. Both are in memory during the change. A model server that
+crashes is started again by the next request. Unloading under memory pressure (rather
+than after idle time) is not implemented yet.
 
 ## Repository
 
@@ -209,7 +242,7 @@ to `/data` between runs.
 | M0 Workspace repaired, tested | Done |
 | M1 Boots to a console shell (QEMU, arm64 and amd64) | Done |
 | M2 Control plane, sandboxed agents, event bus | Done |
-| M3 Inference service, model aliases and switching | In progress: router, aliases, switching and metrics done; local model server and agent tool loop to do; Anthropic provider done against a stand-in, real-service check pending a key |
+| M3 Inference service, model aliases and switching | In progress: router, aliases, switching and metrics done; agent access to models and agent tool loop to do; local models work with a real model; Anthropic provider done against a stand-in, real-service check pending a key |
 | M4 Persistent semantic store | Planned |
 | M5 Interoperation with other AI systems (MCP, A2A) | Planned |
 | M6 SSH, phone web app, voice and image | Planned |

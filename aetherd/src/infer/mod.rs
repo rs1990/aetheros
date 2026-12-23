@@ -14,6 +14,7 @@
 
 pub mod anthropic;
 pub mod gate;
+pub mod local;
 pub mod registry;
 
 use std::collections::HashMap;
@@ -48,6 +49,8 @@ const TAIL_BYTES: usize = 16 * 1024;
 const MAX_TRANSLATED_BYTES: usize = 32 << 20;
 const CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
 
+pub type HttpClient = Client<HttpsConnector<HttpConnector>, Body>;
+
 pub struct InferError {
     pub status: StatusCode,
     pub message: String,
@@ -70,7 +73,9 @@ pub struct Inference {
     /// Serialises configuration changes (read, modify, save, swap).
     update: Mutex<()>,
     gates: Mutex<HashMap<String, (u32, Arc<Gate>)>>,
-    client: Client<HttpsConnector<HttpConnector>, Body>,
+    client: HttpClient,
+    /// Model servers on this machine.
+    pub local: Arc<local::Local>,
     bus: Arc<EventBus>,
     config_path: PathBuf,
     secrets_dir: PathBuf,
@@ -84,6 +89,7 @@ impl Inference {
         config_path: PathBuf,
         secrets_dir: PathBuf,
         node: String,
+        local: local::Config,
     ) -> Result<Self, String> {
         let registry = match std::fs::read_to_string(&config_path) {
             Ok(text) => {
@@ -92,11 +98,13 @@ impl Inference {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Registry::default(),
             Err(e) => return Err(format!("{}: {e}", config_path.display())),
         };
+        let client = build_client()?;
         Ok(Self {
             registry: RwLock::new(Arc::new(registry)),
             update: Mutex::new(()),
             gates: Mutex::new(HashMap::new()),
-            client: build_client()?,
+            local: local::Local::new(local, bus.clone(), client.clone()),
+            client,
             bus,
             config_path,
             secrets_dir,
@@ -220,8 +228,25 @@ impl Inference {
                 done: false,
             };
             request["model"] = Value::String(target.model.name.clone());
+            // A local model is loaded first if it is not already.
+            let lease = match target.provider.kind {
+                Kind::Local => match self.local.ensure(&target).await {
+                    Ok(lease) => Some(lease),
+                    Err(error) => {
+                        meter.fail(&error);
+                        last_error = InferError::new(
+                            StatusCode::BAD_GATEWAY,
+                            format!("model '{}': {error}", target.model_id),
+                        );
+                        continue;
+                    }
+                },
+                _ => None,
+            };
+            let base_url =
+                lease.as_ref().map_or(target.provider.base_url.as_str(), |l| l.base_url());
             let outgoing = match target.provider.kind {
-                Kind::Openai => Ok(request.clone()),
+                Kind::Openai | Kind::Local => Ok(request.clone()),
                 Kind::Anthropic => anthropic::request(&request, &target.model.name),
             };
             let outgoing = match outgoing {
@@ -237,9 +262,9 @@ impl Inference {
                     continue;
                 }
             };
-            match self.send(&target, &outgoing).await {
+            match self.send(&target, base_url, &outgoing).await {
                 Ok(response) if !retryable(response.status()) => {
-                    return Ok(metered(response, meter, permit));
+                    return Ok(metered(response, meter, permit, lease));
                 }
                 Ok(response) => {
                     let status = response.status();
@@ -264,14 +289,15 @@ impl Inference {
     async fn send(
         &self,
         target: &Target,
+        base_url: &str,
         request: &Value,
     ) -> Result<Response<hyper::body::Incoming>, String> {
         let body = serde_json::to_vec(request).map_err(|e| format!("encode request: {e}"))?;
         let (path, key_header, key_prefix) = match target.provider.kind {
-            Kind::Openai => ("chat/completions", header::AUTHORIZATION, "Bearer "),
+            Kind::Openai | Kind::Local => ("chat/completions", header::AUTHORIZATION, "Bearer "),
             Kind::Anthropic => ("messages", header::HeaderName::from_static("x-api-key"), ""),
         };
-        let mut builder = Request::post(format!("{}/{path}", target.provider.base_url))
+        let mut builder = Request::post(format!("{base_url}/{path}"))
             .header(header::CONTENT_TYPE, "application/json");
         if target.provider.kind == Kind::Anthropic {
             builder = builder.header("anthropic-version", anthropic::VERSION);
@@ -298,7 +324,7 @@ fn retryable(status: StatusCode) -> bool {
     status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS
 }
 
-fn build_client() -> Result<Client<HttpsConnector<HttpConnector>, Body>, String> {
+fn build_client() -> Result<HttpClient, String> {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::CertificateDer;
 
@@ -388,7 +414,13 @@ impl Meter {
             data["input_tokens"] = json!(input);
             data["output_tokens"] = json!(output);
             data["cost_usd"] = json!(self.target.model.cost(input, output));
-            let generating = now.duration_since(self.first_byte.unwrap_or(self.admitted));
+            // A streamed reply is generated from its first byte on. A
+            // complete reply arrives all at once after it was generated,
+            // so its time runs from when the request was sent.
+            let generating = match self.first_byte {
+                Some(first) if self.stream => now.duration_since(first),
+                _ => now.duration_since(self.admitted),
+            };
             if output > 0 && generating > Duration::ZERO {
                 let rate = output as f64 / generating.as_secs_f64();
                 data["tokens_per_s"] = json!((rate * 10.0).round() / 10.0);
@@ -427,6 +459,7 @@ fn metered(
     response: Response<hyper::body::Incoming>,
     mut meter: Meter,
     permit: Permit,
+    lease: Option<local::Lease>,
 ) -> Response<Body> {
     let (mut parts, body) = response.into_parts();
     meter.status = parts.status.as_u16();
@@ -435,7 +468,7 @@ fn metered(
         parts.headers.remove(name);
     }
     let translate = match meter.target.provider.kind {
-        Kind::Openai => Translate::No,
+        Kind::Openai | Kind::Local => Translate::No,
         Kind::Anthropic if meter.stream && parts.status.is_success() => {
             Translate::Stream(StreamTranslator::new(crate::events::now_ms() / 1000))
         }
@@ -444,7 +477,7 @@ fn metered(
     };
     Response::from_parts(
         parts,
-        Body::new(Metered { inner: body, meter, translate, _permit: permit }),
+        Body::new(Metered { inner: body, meter, translate, _permit: permit, _lease: lease }),
     )
 }
 
@@ -464,6 +497,8 @@ struct Metered {
     meter: Meter,
     translate: Translate,
     _permit: Permit,
+    /// Keeps a local model loaded until the reply has been delivered.
+    _lease: Option<local::Lease>,
 }
 
 /// A complete provider reply (or error) in the chat-completions format.

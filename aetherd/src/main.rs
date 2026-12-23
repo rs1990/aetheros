@@ -45,6 +45,7 @@ use tokio::sync::Semaphore;
 
 const RUN_DIR: &str = "/run/aether";
 const DATA_DIR: &str = "/data";
+const LLAMA_SERVER: &str = "/usr/bin/llama-server";
 const LISTEN: &str = "[::]:8443";
 /// Simultaneous remote connections, handshakes included.
 const MAX_REMOTE_CONNECTIONS: usize = 256;
@@ -116,9 +117,15 @@ async fn serve() -> Result<(), String> {
         data_dir.join("etc/models.toml"),
         secrets.join("providers"),
         hostname.trim().to_owned(),
+        infer::local::Config {
+            binary: PathBuf::from(env_or("AETHERD_LLAMA", LLAMA_SERVER)),
+            models_dir: data_dir.join("models"),
+            log: run_dir.join("llama-server.log"),
+        },
     )?;
+    let app_infer = Arc::new(infer);
     let app = api::App {
-        infer: Arc::new(infer),
+        infer: app_infer.clone(),
         agents: agents.clone(),
         bus: bus.clone(),
         auth,
@@ -161,6 +168,7 @@ async fn serve() -> Result<(), String> {
 
     log("info", "stopping");
     agents.kill_all();
+    app_infer.local.unload_all();
     // Give exit events a moment to be recorded, then flush the log to disk.
     for _ in 0..50 {
         if agents.running_count() == 0 {
