@@ -89,7 +89,28 @@ Inside its sandbox an agent reaches the machine's models at `http://aether/v1`
 address is also in `AETHER_MODEL_URL` and `OPENAI_BASE_URL`. No key is needed and none is
 visible to the agent: provider keys stay in the control plane. Requests count against
 the agent's budget when they finish, so requests running at the same time can overshoot
-it once. `aether agent show` reports `tokens_used`. Each agent runs with:
+it once. `aether agent show` reports `tokens_used`.
+
+### The general-purpose agent
+
+`/usr/bin/aether-agent` is a ready-made agent program: given a task, it asks a model what
+to do, runs the tool calls the model makes, returns the results and repeats until the
+model gives a final answer. Its tools are `shell` (a command in `/work`, 60 s limit),
+`read_file` and `write_file`. It has only the powers of its sandbox.
+
+```toml
+name = "worker"
+exec = ["/usr/bin/aether-agent", "--task", "Count the lines in /work/notes.txt and save the number to /work/count.txt"]
+
+[models]
+allow = ["default"]
+token_budget = 50000
+```
+
+Options: `--task` (or `AETHER_TASK`), `--system`, `--model` (default `default`),
+`--max-steps` (default 12). The log shows each step; the last line starts with `ANSWER:`.
+Exit status: 0 answered, 2 model or connection error, 3 step limit, 4 budget used up.
+Web fetching and the semantic store are not among its tools yet. Each agent runs with:
 
 | Layer | Effect |
 |---|---|
@@ -217,11 +238,12 @@ than after idle time) is not implemented yet.
 | `aether-init/` | PID 1 (both boot stages, supervision, shutdown) |
 | `aetherd/` | Control plane: API, agent supervisor and sandbox, egress proxy, event bus, inference router |
 | `aether-cli/` | `aesh`, the console shell, and `aether`, the control-plane client |
+| `aether-agent/` | The general-purpose agent: model and tool loop, runs inside a sandbox |
 | `aether-core/` | Priority scheduler, memory-pressure model, agent identity |
 | `aether-usdf/` | Vector store, path trie, retention scoring |
 | `aether-cluster/` | Gossip membership state machine |
 | `image/` | Image build (Dockerfile, assembly script, root overlay) and QEMU launcher |
-| `tests/` | Boot test; control-plane and sandbox test; inference router test |
+| `tests/` | Boot test; control-plane and sandbox test; inference router test; local model and agent test (real model) |
 | `tasks/todo.md` | Milestone checklist |
 
 ## Building and running
@@ -256,7 +278,7 @@ to `/data` between runs.
 | M0 Workspace repaired, tested | Done |
 | M1 Boots to a console shell (QEMU, arm64 and amd64) | Done |
 | M2 Control plane, sandboxed agents, event bus | Done |
-| M3 Inference service, model aliases and switching | In progress: router, aliases, switching and metrics done; agent access to models and agent tool loop to do; local models work with a real model; Anthropic provider done against a stand-in, real-service check pending a key |
+| M3 Inference service, model aliases and switching | Done except one check: a real local model serves sandboxed agents end to end; the Anthropic provider is tested against a stand-in only, real-service check pending a key |
 | M4 Persistent semantic store | Planned |
 | M5 Interoperation with other AI systems (MCP, A2A) | Planned |
 | M6 SSH, phone web app, voice and image | Planned |

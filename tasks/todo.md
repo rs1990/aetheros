@@ -103,7 +103,14 @@ Differences from the plan, and what is left for later milestones:
       other systems can use AetherOS as a model backend
 - [x] Provider keys in `/data/secrets/providers`: set on the machine only
       (`aether secret set`), root-only files, never in events, logs or API replies
-- [ ] `aether-agent` tool loop
+- [x] `aether-agent` tool loop (tools: shell, read_file, write_file; fetch and the semantic
+      store come with M4/M5). Static binary, 517 KB.
+- [x] Local-model agent task: sandboxed `aether-agent` with Qwen2.5-0.5B completes a
+      file-writing task (`make test-local`, 3 of 3 required). With the first system
+      prompt the model sometimes described the action instead of calling the tool (13 of
+      16 runs succeeded); with a prompt stating that only tool calls act, 38 of 38.
+      A model this small will still fail harder, multi-step tasks.
+- [ ] Remote-provider agent task (needs the user's Anthropic key in the VM)
 - [ ] Done: local-model agent task, remote-provider agent task, priority queue test, and a
       default-model switch under load with no failed request
 

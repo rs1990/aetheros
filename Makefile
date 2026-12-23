@@ -20,9 +20,9 @@ endif
 
 BUILD := build/$(ARCH)
 IMAGE := $(BUILD)/out/aether-$(ARCH).img
-BINS  := aether-init aesh aether aetherd
+BINS  := aether-init aesh aether aetherd aether-agent
 # aetherd's TLS library contains C and assembly; zig cross-compiles it.
-PKGS  := -p aether-init -p aether-cli -p aetherd
+PKGS  := -p aether-init -p aether-cli -p aetherd -p aether-agent
 
 .PHONY: bins image run test test-unit test-boot test-agents test-infer test-local clean
 
