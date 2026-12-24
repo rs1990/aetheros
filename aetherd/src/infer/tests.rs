@@ -19,7 +19,7 @@ pub(crate) struct Fake {
     in_flight: AtomicU64,
     max_in_flight: AtomicU64,
     /// (model, authorization header, first message) of each request, in order of arrival.
-    pub(crate) seen: Mutex<Vec<(String, String, String)>>,
+    seen: Mutex<Vec<(String, String, String)>>,
 }
 
 async fn fake_chat(

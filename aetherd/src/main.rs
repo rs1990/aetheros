@@ -25,6 +25,8 @@ mod agents;
 mod cgroup;
 #[cfg(target_os = "linux")]
 mod sandbox;
+#[cfg(target_os = "linux")]
+mod storefs;
 
 // Agents need Linux namespaces and cgroups. Elsewhere a stand-in keeps the
 // portable parts (API, events, proxy, auth) buildable and testable.
@@ -48,6 +50,8 @@ const RUN_DIR: &str = "/run/aether";
 const DATA_DIR: &str = "/data";
 const LLAMA_SERVER: &str = "/usr/bin/llama-server";
 const LISTEN: &str = "[::]:8443";
+#[cfg(target_os = "linux")]
+const STORE_MOUNT: &str = "/aether/fs";
 /// Simultaneous remote connections, handshakes included.
 const MAX_REMOTE_CONNECTIONS: usize = 256;
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -128,6 +132,19 @@ async fn serve() -> Result<(), String> {
     let store = store::Store::open(&store_dir.join("store.db"), app_infer.clone(), bus.clone())
         .map_err(|e| format!("semantic store: {e}"))?;
     store.start();
+    // The store as files, for the operator's ordinary tools. Optional: the
+    // API works without it.
+    #[cfg(target_os = "linux")]
+    let _store_view = {
+        let at = PathBuf::from(env_or("AETHERD_STORE_MOUNT", STORE_MOUNT));
+        match storefs::mount_view(store.clone(), &at) {
+            Ok(session) => Some(session),
+            Err(e) => {
+                log("warn", &format!("store file view not mounted at {}: {e}", at.display()));
+                None
+            }
+        }
+    };
     let agents = Arc::new(
         agents::Agents::new(
             bus.clone(),

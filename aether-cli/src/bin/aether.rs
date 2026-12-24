@@ -25,6 +25,14 @@ usage: aether <command>
   model config <file.toml>       replace the model configuration
   model pull <url> [name] [sha256]   download a model file for local use
   model files                    model files on this machine, and which are loaded
+  store status                   size, namespaces and search index of the semantic store
+  store put <ns> <path> [file]   store a file, or standard input, as ns/path
+  store get <ns> <path>          print an entry
+  store rm <ns> <path>           remove an entry
+  store ls <ns> [prefix]         list a namespace
+  store search <query> [ns]...   entries closest in meaning, best first
+  store pin|unpin <ns> <path>    keep an entry when room is made, or stop keeping it
+  store limit <megabytes>        size limit; the least recently used entries make room
   secret set <name>              store a provider key, read from standard input
   token create <label>           create an API token (shown once)
   token ls                       list token labels
@@ -124,6 +132,77 @@ fn run(args: &[&str]) -> Result<String, String> {
             ))
         }
         ["model", "files"] => Ok(format_local(&json_call("GET", "/v1/inference/local", None)?)),
+        ["store", "status"] => Ok(format_store(&json_call("GET", "/v1/store", None)?)),
+        ["store", "put", ns, path, rest @ ..] if rest.len() <= 1 => {
+            let mut content = Vec::new();
+            match rest.first() {
+                Some(file) => content = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?,
+                None => {
+                    std::io::stdin().read_to_end(&mut content).map_err(|e| format!("read: {e}"))?;
+                }
+            }
+            let reply = json_call("PUT", &entry_url("entries", ns, path)?, Some(&content))?;
+            let indexed = match (reply["chunks"].as_u64(), reply["indexed"].as_bool()) {
+                (Some(0), _) => "not text, not searchable".to_owned(),
+                (Some(n), Some(true)) => format!("{n} pieces indexed"),
+                (Some(n), _) => format!("{n} pieces, indexing later"),
+                _ => String::new(),
+            };
+            Ok(format!("stored {ns}/{path} ({} bytes; {indexed})\n", reply["bytes"]))
+        }
+        ["store", "get", ns, path] => {
+            let (status, body) = call("GET", &entry_url("entries", ns, path)?, None)?;
+            check(status, &body)?;
+            // Entries can hold any bytes: written as they are.
+            std::io::stdout().write_all(&body).map_err(|e| format!("write: {e}"))?;
+            Ok(String::new())
+        }
+        ["store", "rm", ns, path] => {
+            json_call("DELETE", &entry_url("entries", ns, path)?, None)?;
+            Ok(format!("removed {ns}/{path}\n"))
+        }
+        ["store", "ls", ns, rest @ ..] if rest.len() <= 1 => {
+            let prefix = escape(rest.first().copied().unwrap_or(""));
+            let path = format!("/v1/store/entries/{}?prefix={prefix}", segment(ns)?);
+            let reply = json_call("GET", &path, None)?;
+            let entries = reply["entries"].as_array().cloned().unwrap_or_default();
+            Ok(entries
+                .iter()
+                .map(|e| {
+                    let pinned = if e["pinned"] == true { "  pinned" } else { "" };
+                    format!("{:>10}  {}{pinned}\n", e["bytes"], text(&e["path"]))
+                })
+                .collect())
+        }
+        ["store", "search", query, spaces @ ..] => {
+            let mut body = json!({ "query": query });
+            if !spaces.is_empty() {
+                body["namespaces"] = json!(spaces);
+            }
+            let reply = json_call("POST", "/v1/store/search", Some(body.to_string().as_bytes()))?;
+            let results = reply["results"].as_array().cloned().unwrap_or_default();
+            Ok(results
+                .iter()
+                .map(|r| {
+                    let line: String =
+                        text(&r["text"]).split_whitespace().collect::<Vec<_>>().join(" ");
+                    let line: String = line.chars().take(100).collect();
+                    let score = r["score"].as_f64().unwrap_or(0.0);
+                    format!("{score:.3}  {}/{}\n       {line}\n", text(&r["ns"]), text(&r["path"]))
+                })
+                .collect())
+        }
+        ["store", action @ ("pin" | "unpin"), ns, path] => {
+            let method = if *action == "pin" { "PUT" } else { "DELETE" };
+            json_call(method, &entry_url("pins", ns, path)?, None)?;
+            Ok(format!("{action}ned {ns}/{path}\n"))
+        }
+        ["store", "limit", megabytes] => {
+            let megabytes: u64 = megabytes.parse().map_err(|_| USAGE)?;
+            let body = json!({ "mb": megabytes }).to_string();
+            json_call("PUT", "/v1/store/limit", Some(body.as_bytes()))?;
+            Ok(format!("limit {megabytes} MiB\n"))
+        }
         ["secret", "set", name] => {
             // Read from standard input so the key never appears in a
             // command line or shell history.
@@ -161,6 +240,63 @@ fn segment(value: &str) -> Result<&str, String> {
     } else {
         Err(format!("invalid name '{value}'"))
     }
+}
+
+/// Percent-escape everything in a path but letters, digits, `-_.~/`.
+fn escape(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~/".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// URL of a store entry (`kind` is `entries` or `pins`).
+fn entry_url(kind: &str, ns: &str, path: &str) -> Result<String, String> {
+    if path.is_empty() {
+        return Err("the entry path is empty".into());
+    }
+    Ok(format!("/v1/store/{kind}/{}/{}", segment(ns)?, escape(path)))
+}
+
+fn format_store(s: &Value) -> String {
+    let mib = |v: &Value| v.as_f64().unwrap_or(0.0) / f64::from(1 << 20);
+    let index = &s["index"];
+    let mut out = format!(
+        "entries: {}, {:.1} MiB of {:.0} MiB\n",
+        s["entries"],
+        mib(&s["bytes"]),
+        mib(&s["limit_bytes"])
+    );
+    match index["model"].as_str() {
+        Some(model) => {
+            out.push_str(&format!("index:   {} pieces, model {model}", index["vectors"]));
+            match index["wanted"].as_str() {
+                Some(wanted) if wanted != model => {
+                    out.push_str(&format!("; changing to {wanted}, {} to go", index["pending"]))
+                }
+                _ if index["pending"].as_u64() > Some(0) => {
+                    out.push_str(&format!("; {} waiting", index["pending"]))
+                }
+                _ => {}
+            }
+            out.push('\n');
+        }
+        None => out.push_str("index:   none (point the alias `embed` at an embedding model)\n"),
+    }
+    for space in s["namespaces"].as_array().cloned().unwrap_or_default() {
+        out.push_str(&format!(
+            "  {:<20} {:>6} entries  {:>8.1} MiB\n",
+            text(&space["name"]),
+            space["entries"],
+            mib(&space["bytes"])
+        ));
+    }
+    out
 }
 
 fn text(value: &Value) -> &str {
@@ -371,6 +507,34 @@ mod tests {
         assert!(run(&["events", "--bogus", "1"]).is_err());
         assert!(run(&["agent", "logs", "a", "many"]).is_err());
         assert!(run(&["model", "use", "default"]).is_err(), "alias needs at least one model");
+        assert!(run(&["store", "put", "ns"]).is_err());
+        assert!(run(&["store", "limit", "lots"]).is_err());
+        assert!(run(&["store", "get", "bad ns", "a"]).is_err());
+        assert!(run(&["store", "get", "ns", ""]).is_err());
+    }
+
+    #[test]
+    fn store_paths_and_status() {
+        assert_eq!(escape("dir/a b.txt"), "dir/a%20b.txt");
+        assert_eq!(escape("ü?#%"), "%C3%BC%3F%23%25");
+        assert_eq!(
+            entry_url("entries", "notes", "x/y z").unwrap(),
+            "/v1/store/entries/notes/x/y%20z"
+        );
+        let status = json!({
+            "entries": 3, "bytes": 1572864, "limit_bytes": 268435456,
+            "namespaces": [{ "name": "notes", "entries": 3, "bytes": 1572864 }],
+            "index": { "model": "ea", "wanted": "eb", "vectors": 7, "pending": 4 },
+        });
+        let shown = format_store(&status);
+        assert!(shown.starts_with("entries: 3, 1.5 MiB of 256 MiB\n"), "{shown}");
+        assert!(
+            shown.contains("index:   7 pieces, model ea; changing to eb, 4 to go\n"),
+            "{shown}"
+        );
+        assert!(shown.contains("  notes "), "{shown}");
+        let empty = json!({ "entries": 0, "bytes": 0, "limit_bytes": 1048576, "namespaces": [], "index": { "model": null, "vectors": 0, "pending": 0 } });
+        assert!(format_store(&empty).contains("index:   none"));
     }
 
     #[test]

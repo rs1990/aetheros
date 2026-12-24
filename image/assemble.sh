@@ -55,7 +55,7 @@ install -m 0755 /bins/aetherd "$ROOT/usr/sbin/aetherd"
 install -m 0755 /bins/aether-agent "$ROOT/usr/bin/aether-agent"
 install -m 0755 /bins/llama-server "$ROOT/usr/bin/llama-server"
 chmod 0755 "$ROOT/etc/aether/udhcpc.sh"
-mkdir -p "$ROOT/data"
+mkdir -p "$ROOT/data" "$ROOT/aether/fs"
 # The root is read-only; files that change at runtime live in /run.
 ln -sfn /run/resolv.conf "$ROOT/etc/resolv.conf"
 rm -f "$ROOT/.dockerenv"

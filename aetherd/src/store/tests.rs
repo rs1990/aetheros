@@ -307,8 +307,9 @@ async fn entries_are_kept_when_embedding_fails_and_indexed_later() {
     assert_eq!(summary["indexed"], true, "the model works; this text has no vector");
     put(&store, "n", "fine", "ordinary text").await;
     let mixed = format!(
-        "{}\n\nUNEMBEDDABLE middle\n\n{}",
+        "{}\n\n{}\n\n{}",
         "start words. ".repeat(60),
+        "UNEMBEDDABLE middle. ".repeat(12),
         "end words about llamas. ".repeat(30)
     );
     put(&store, "n", "mixed", &mixed).await;
@@ -446,4 +447,41 @@ async fn http_interface_and_agent_permissions() {
     assert_eq!(refusals[0].data["request"], "PUT /entries/notes/other.txt");
     let written = events.iter().rfind(|e| e.kind == "store.put").unwrap();
     assert_eq!(written.agent.as_deref(), Some("worker"));
+}
+
+#[tokio::test]
+async fn file_view_queries() {
+    let (_a, url) = start_fake("a").await;
+    let rig = rig("store-view", &config(&url, &url, ""));
+    let store = open(&rig);
+    for (ns, path, text) in [
+        ("notes", "top.txt", "0123456789"),
+        ("notes", "dir/a.txt", "a"),
+        ("notes", "dir/sub/b.txt", "bb"),
+        ("notes", "dir2", "an entry"),
+        ("notes", "dir2/inside", "and a directory of the same name"),
+        ("work", "x", "x"),
+    ] {
+        put(&store, ns, path, text).await;
+    }
+    assert_eq!(store.namespaces(), ["notes", "work"]);
+    let names = |ns: &str, dir: &str| -> Vec<(String, bool)> {
+        store.children(ns, dir).into_iter().map(|c| (c.0, c.1)).collect()
+    };
+    let named = |list: &[(&str, bool)]| -> Vec<(String, bool)> {
+        list.iter().map(|(n, d)| (n.to_string(), *d)).collect()
+    };
+    assert_eq!(names("notes", ""), named(&[("dir", true), ("dir2", true), ("top.txt", false)]));
+    assert_eq!(names("notes", "dir"), named(&[("a.txt", false), ("sub", true)]));
+    assert_eq!(names("notes", "dir/sub"), named(&[("b.txt", false)]));
+    assert!(names("notes", "di").is_empty(), "a name prefix is not a directory");
+    assert!(names("nowhere", "").is_empty());
+    assert_eq!(store.children("notes", "")[2].2, 10, "size");
+
+    assert_eq!(store.stat("notes", "top.txt").map(|s| s.0), Some(10));
+    assert_eq!(store.stat("notes", "dir"), None);
+    assert_eq!(store.read_at("notes", "top.txt", 0, 4).as_deref(), Some(&b"0123"[..]));
+    assert_eq!(store.read_at("notes", "top.txt", 8, 100).as_deref(), Some(&b"89"[..]));
+    assert_eq!(store.read_at("notes", "top.txt", 10, 100).as_deref(), Some(&b""[..]));
+    assert_eq!(store.read_at("notes", "absent", 0, 1), None);
 }

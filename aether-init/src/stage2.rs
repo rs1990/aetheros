@@ -34,6 +34,8 @@ pub fn run() -> Result<()> {
 
     log!("stage 2 started");
     load_device_modules();
+    // Not a device: the control plane mounts the store's file view with it.
+    run_tool("modprobe", &["fuse"]);
     log!("drivers loaded");
     let persistent = mount_data();
     log!("data mounted");

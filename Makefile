@@ -6,6 +6,7 @@
 #   make test-agents      control plane and sandbox test only
 #   make test-infer       inference router test only
 #   make test-local       local model test only (downloads a 491 MB model once)
+#   make test-store       semantic store test only (downloads two small models once)
 # Needs: rustup, zig and cargo-zigbuild, docker, qemu.
 ARCH ?= arm64
 # Data partition size in MiB; model files are stored there.
@@ -24,7 +25,7 @@ BINS  := aether-init aesh aether aetherd aether-agent
 # aetherd's TLS library contains C and assembly; zig cross-compiles it.
 PKGS  := -p aether-init -p aether-cli -p aetherd -p aether-agent
 
-.PHONY: bins image run test test-unit test-boot test-agents test-infer test-local clean
+.PHONY: bins image run test test-unit test-boot test-agents test-infer test-local test-store clean
 
 bins:
 	cargo zigbuild --release --locked --target $(TRIPLE) $(PKGS)
@@ -59,7 +60,10 @@ test-infer:
 test-local:
 	python3 tests/local.py $(ARCH) $(IMAGE)
 
-test: test-unit test-boot test-agents test-infer test-local
+test-store:
+	python3 tests/store.py $(ARCH) $(IMAGE)
+
+test: test-unit test-boot test-agents test-infer test-local test-store
 
 clean:
 	cargo clean

@@ -215,7 +215,8 @@ def main():
         assert out.count("HTTP/1.1 429") == 1 and "token budget used up (26 of 20)" in out, out
         assert out.count("HTTP/1.1 403") == 1 and "may not use model 'alpha'" in out, out
         assert '"id":"beta"' in out and '"id":"default"' in out and '"id":"alpha"' not in out, out
-        assert out.rstrip().endswith("2"), out  # AETHER_MODEL_URL and OPENAI_BASE_URL
+        # AETHER_MODEL_URL, OPENAI_BASE_URL and AETHER_STORE_URL
+        assert out.rstrip().endswith("3"), out
         assert (info["tokens_used"], info["token_budget"]) == (26, 20), info
 
         # An agent whose manifest names no models has no model access.

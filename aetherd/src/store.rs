@@ -1,7 +1,7 @@
 //! The persistent semantic store.
 //!
 //! Entries are named `namespace/path` and hold any bytes. Text entries are
-//! split into pieces, each piece is embedded by the model behind the alias
+//! split into pieces along their paragraphs, each piece is embedded by the model behind the alias
 //! `embed`, and a search compares the query with every piece. Everything
 //! is kept in one SQLite file, so it survives restarts and power loss; the
 //! search index is rebuilt in memory from the stored vectors at start.
@@ -35,9 +35,12 @@ use crate::infer::Inference;
 
 /// Largest single entry.
 pub const MAX_ENTRY_BYTES: usize = 4 << 20;
-/// Size of the pieces text is embedded in. About 250 tokens of English,
-/// within the 512-token limit of small embedding models.
+/// Largest piece of text embedded as one. About 250 tokens of English,
+/// within the limits of small embedding models.
 const CHUNK_BYTES: usize = 1000;
+/// Pieces shorter than this (headings, list items) are joined with what
+/// follows them.
+const CHUNK_MIN_BYTES: usize = 200;
 /// Pieces sent to the model in one request.
 const EMBED_BATCH: usize = 16;
 const DEFAULT_LIMIT_BYTES: i64 = 256 << 20;
@@ -382,7 +385,9 @@ impl Store {
             }
         };
         let mut pieces = Vec::new();
-        for (seq, range) in chunk::split(text.unwrap_or(""), CHUNK_BYTES).into_iter().enumerate() {
+        for (seq, range) in
+            chunk::split(text.unwrap_or(""), CHUNK_MIN_BYTES, CHUNK_BYTES).into_iter().enumerate()
+        {
             sql(tx.execute(
                 "INSERT INTO chunks(entry, seq, start, len) VALUES (?1, ?2, ?3, ?4)",
                 params![entry, seq as i64, range.start as i64, range.len() as i64],
@@ -544,6 +549,81 @@ impl Store {
             }))
         }))?;
         sql(rows.collect())
+    }
+
+    // The file view's queries. They do not count as use, except `touch`.
+
+    pub fn namespaces(&self) -> Vec<String> {
+        let db = self.db();
+        db.prepare("SELECT DISTINCT ns FROM entries ORDER BY ns")
+            .and_then(|mut query| query.query_map([], |r| r.get(0))?.collect())
+            .unwrap_or_default()
+    }
+
+    /// What is directly inside the directory `dir` of a namespace (`""`
+    /// for its top): name, whether it is a directory, size, modified time.
+    /// A name that is both an entry and a directory is listed as the
+    /// directory.
+    pub fn children(&self, ns: &str, dir: &str) -> Vec<(String, bool, u64, i64)> {
+        let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+        let rows: Vec<(String, u64, i64)> = {
+            let db = self.db();
+            db.prepare(
+                "SELECT path, bytes, updated_ms FROM entries
+                 WHERE ns = ?1 AND substr(path, 1, length(?2)) = ?2 ORDER BY path",
+            )
+            .and_then(|mut query| {
+                query
+                    .query_map([ns, prefix.as_str()], |r| {
+                        Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get(2)?))
+                    })?
+                    .collect()
+            })
+            .unwrap_or_default()
+        };
+        let mut children: Vec<(String, bool, u64, i64)> = Vec::new();
+        for (path, bytes, updated) in rows {
+            let rest = &path[prefix.len()..];
+            let (name, is_dir) = match rest.split_once('/') {
+                Some((name, _)) => (name, true),
+                None => (rest, false),
+            };
+            match children.iter_mut().find(|child| child.0 == name) {
+                Some(child) => child.1 |= is_dir,
+                None => children.push((name.to_owned(), is_dir, bytes, updated)),
+            }
+        }
+        children
+    }
+
+    /// Size and modified time of an entry.
+    pub fn stat(&self, ns: &str, path: &str) -> Option<(u64, i64)> {
+        self.db()
+            .query_row(
+                "SELECT bytes, updated_ms FROM entries WHERE ns = ?1 AND path = ?2",
+                [ns, path],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)),
+            )
+            .ok()
+    }
+
+    /// Up to `len` bytes of an entry from `offset`.
+    pub fn read_at(&self, ns: &str, path: &str, offset: u64, len: u32) -> Option<Vec<u8>> {
+        self.db()
+            .query_row(
+                "SELECT substr(content, ?3, ?4) FROM entries WHERE ns = ?1 AND path = ?2",
+                params![ns, path, offset as i64 + 1, len],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+
+    /// Record a use of an entry.
+    pub fn touch(&self, ns: &str, path: &str) {
+        let _ = self.db().execute(
+            "UPDATE entries SET accessed_ms = ?3, hits = hits + 1 WHERE ns = ?1 AND path = ?2",
+            params![ns, path, now_ms()],
+        );
     }
 
     /// Entries most similar in meaning to `query`, best first. `spaces`

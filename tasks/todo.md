@@ -121,13 +121,33 @@ same path in the booted image over HTTPS. Not yet exercised against a real provi
 real model.
 
 ## M4. Persistent semantic store
-- [ ] SQLite persistence, embeddings via inference service
-- [ ] Each entry records which embedding model produced it; changing the `embed` alias
+- [x] SQLite persistence (`/data/store/store.db`), embeddings via the inference service
+      (`POST /v1/embeddings`, alias `embed`, local models with `embedding = true`)
+- [x] Each entry records which embedding model produced it; changing the `embed` alias
       re-embeds in the background at low priority, and search uses only matching vectors
-- [ ] Pressure-gated retention with hysteresis
-- [ ] FUSE at `/aether/fs`, `aether store put|get|search`
-- [ ] Done: survives reboot, namespace permission refused, FUSE works, embed-model switch
-      completes with search working throughout
+- [x] Size limit with hysteresis: least recently used entries make room down to 85%;
+      pinned entries stay (replaces the prototype's in-memory scoring)
+- [x] FUSE at `/aether/fs` (read-only), `aether store put|get|rm|ls|search|pin|limit|status`
+- [x] Per-agent namespaces: manifest `[store] read / write`, through the agent proxy
+- [x] Done: survives reboot, namespace permission refused, FUSE works, embed-model switch
+      completes with search working throughout (`make test-store`)
+
+Measured (arm64 VM, 2026-12-24): search 11 ms with 22 pieces; write 16-400 ms; 150-176
+searches answered during a model change; control plane idle 5-7 MB resident.
+
+Found on the way:
+- Pieces packed to 1000 bytes across paragraphs hid a passage inside a long entry (an
+  unrelated entry ranked above it). Pieces now follow paragraphs.
+- The `fuser` library keeps a fixed 16 MiB buffer resident (control plane 21 MB instead of
+  5). Replaced by a direct read-only implementation of the protocol.
+
+Not done, by choice or for later:
+- [ ] File view is read-only and root-only; agents use the HTTP routes
+- [ ] `aether-agent` has no store tools yet (search, read, write)
+- [ ] Query/document prefixes that some embedding models want (bge, e5, nomic)
+- [ ] Agent searches are not charged to the agent's token budget
+- [ ] Approximate index beyond ~100k pieces
+- [ ] `aether-usdf` still carries the unused prototype modules (vector, vfs, retention)
 
 ## M5. Interoperation with other AI systems
 - [ ] MCP client: agents use external MCP servers as tools, gated by the agent manifest

@@ -78,6 +78,10 @@ token_budget = 200000  # input + output tokens for one run; 0 = no limit
 default = "fast"       # optional: what this agent gets when it asks for `default`
                        # (the target must be in `allow`)
 
+[store]
+read = ["notes"]       # namespaces of the semantic store it may read and search
+write = ["scratch"]    # namespaces it may write; writing does not imply reading
+
 [env]
 MODE = "fast"
 ```
@@ -89,7 +93,10 @@ Inside its sandbox an agent reaches the machine's models at `http://aether/v1`
 address is also in `AETHER_MODEL_URL` and `OPENAI_BASE_URL`. No key is needed and none is
 visible to the agent: provider keys stay in the control plane. Requests count against
 the agent's budget when they finish, so requests running at the same time can overshoot
-it once. `aether agent show` reports `tokens_used`.
+it once. `aether agent show` reports `tokens_used`. Embeddings are at
+`POST /v1/embeddings` under the same permissions, and the semantic store at
+`http://aether/v1/store` (also in `AETHER_STORE_URL`), limited to the namespaces the
+manifest lists.
 
 ### The general-purpose agent
 
@@ -141,6 +148,8 @@ is one event on a single ordered stream, kept in memory and appended to
 | `POST /v1/chat/completions`, `GET /v1/models` | OpenAI-compatible inference |
 | `GET /v1/inference`, `PUT /v1/inference/aliases/{alias}` | Model configuration; switch an alias |
 | `GET /v1/inference/local` | Model files on the machine, and which are loaded |
+| `POST /v1/embeddings` | OpenAI-compatible embeddings; `model` defaults to the alias `embed` |
+| `/v1/store`, `/v1/store/...` | The semantic store (see below) |
 | `GET /v1/events?after=SEQ&limit=N` | Events after a sequence number |
 | `GET /v1/events/stream?after=SEQ` | WebSocket: history, then live events |
 
@@ -231,6 +240,75 @@ finish on the old model. Both are in memory during the change. A model server th
 crashes is started again by the next request. Unloading under memory pressure (rather
 than after idle time) is not implemented yet.
 
+## Semantic store
+
+A place for agents and the operator to keep text and find it again by meaning. Entries are
+named `namespace/path` and hold any bytes, up to 4 MiB each. Everything is in one SQLite
+file on `/data` and survives reboots and power loss.
+
+```
+aether store put notes recipes/bread.txt bread.txt   # or standard input
+aether store search "how do I make a loaf"            # best matches first; add namespaces to narrow
+aether store get notes recipes/bread.txt
+aether store ls notes recipes/
+aether store rm notes recipes/bread.txt
+aether store status
+ls /aether/fs/notes ; grep -r yeast /aether/fs        # the same entries as read-only files
+```
+
+**Search.** Text is split along its paragraphs (short ones, such as headings, are joined to
+what follows; long ones are cut at 1000 bytes). Each piece is embedded by the first model of
+the alias `embed`, and a search compares the query with every piece, exactly. Entries that
+are not text are stored but not searchable. An embedding model on the machine is declared
+with `embedding = true`; give it a provider of its own, since a local provider holds one
+model at a time:
+
+```toml
+[providers.embedder]
+kind = "local"
+max_concurrent = 1
+context = 512
+
+[models.bge]
+provider = "embedder"
+name = "bge-small-en-v1.5-q8_0.gguf"
+embedding = true
+
+[aliases]
+embed = ["bge"]
+```
+
+Without an `embed` alias, entries are stored and search answers 503 saying why; they are
+indexed in the background once a model is configured. If embedding fails at a write, the
+entry is kept and indexed later.
+
+**Changing the embedding model.** Vectors from different models cannot be compared, so
+each is stored with the model that made it. After `aether model use embed <other>` the
+pieces are embedded again in the background at low priority while searches keep using the
+old model; when the last piece is done the new model takes over and the old vectors are
+deleted. `aether store status` shows the progress.
+
+**Size limit.** `aether store limit <MiB>` (default 256). A write that would pass the limit
+removes the entries unused for longest until the store is at 85% of it. `aether store pin`
+protects an entry; a write that cannot fit is refused and removes nothing.
+
+**Routes** (under `/v1/store`; agents use the same ones at `http://aether/v1/store`):
+
+| Route | |
+|---|---|
+| `GET` (empty) | Sizes, namespaces, index state (operator only) |
+| `PUT /entries/{ns}/{path}`, `GET`, `DELETE` | Store the body; read; remove |
+| `GET /entries/{ns}?prefix=&limit=` | List a namespace |
+| `POST /search` | Body `{"query", "namespaces"?, "limit"?}` |
+| `PUT /pins/{ns}/{path}`, `DELETE` | Pin; unpin |
+| `PUT /limit` | Body `{"mb": N}` (operator only) |
+
+Limits to know: the file view is read-only and for root; an entry named like a directory
+of other entries (`a` beside `a/b`) shows there as the directory only. The index is exact
+and in memory, which is fine to roughly a hundred thousand pieces. A search by an agent is
+not counted against its token budget. Small embedding models rank paraphrases well but not
+perfectly; some need a query prefix for best results, which is not supported yet.
+
 ## Repository
 
 | Path | What |
@@ -240,10 +318,10 @@ than after idle time) is not implemented yet.
 | `aether-cli/` | `aesh`, the console shell, and `aether`, the control-plane client |
 | `aether-agent/` | The general-purpose agent: model and tool loop, runs inside a sandbox |
 | `aether-core/` | Priority scheduler, memory-pressure model, agent identity |
-| `aether-usdf/` | Vector store, path trie, retention scoring |
+| `aether-usdf/` | Store building blocks: text chunking and the vector index (plus the earlier in-memory prototype, no longer used by the control plane) |
 | `aether-cluster/` | Gossip membership state machine |
 | `image/` | Image build (Dockerfile, assembly script, root overlay) and QEMU launcher |
-| `tests/` | Boot test; control-plane and sandbox test; inference router test; local model and agent test (real model) |
+| `tests/` | Boot test; control-plane and sandbox test; inference router test; local model and agent test (real model); semantic store test (real embedding models) |
 | `tasks/todo.md` | Milestone checklist |
 
 ## Building and running
@@ -255,7 +333,7 @@ Python 3.
 ```bash
 make image            # build build/arm64/out/aether-arm64.img
 make run              # boot it in QEMU; the serial console is this terminal
-make test             # unit tests, lint, and the three tests that boot the image
+make test             # unit tests, lint, and the five tests that boot the image
 
 make image ARCH=amd64 # x86_64 image for UEFI PCs
 ```
@@ -279,7 +357,7 @@ to `/data` between runs.
 | M1 Boots to a console shell (QEMU, arm64 and amd64) | Done |
 | M2 Control plane, sandboxed agents, event bus | Done |
 | M3 Inference service, model aliases and switching | Done except one check: a real local model serves sandboxed agents end to end; the Anthropic provider is tested against a stand-in only, real-service check pending a key |
-| M4 Persistent semantic store | Planned |
+| M4 Persistent semantic store | Done: persistent store with semantic search, embedding-model change without downtime, size limit with eviction, read-only file view, per-agent namespaces. Tested in the VM with real embedding models, including a reboot |
 | M5 Interoperation with other AI systems (MCP, A2A) | Planned |
 | M6 SSH, phone web app, voice and image | Planned |
 | M7 Dashboard: performance, evals, live agent view | Planned |
