@@ -35,6 +35,13 @@
 //!   GET    /v1/inference         providers, models and aliases
 //!   PUT    /v1/inference/aliases/{alias}   body: {"models": ["...", ...]}
 //!
+//! Other systems this machine's agents may use (see `peers`):
+//!   GET    /v1/peers
+//!   GET    /v1/peers/{name}/tools      what the peer offers (asks the peer)
+//!   PUT    /v1/peers/{name}            body: {"kind": "mcp"|"a2a", "url", "secret"?}; local only
+//!   DELETE /v1/peers/{name}            local only
+//!   POST   /v1/peers/{name}/call       body: {"tool", "arguments"}; local only
+//!
 //! Local socket only:
 //!   PUT    /v1/inference/config            body: registry (TOML)
 //!   PUT    /v1/inference/secrets/{name}    body: the provider key
@@ -72,6 +79,7 @@ use crate::gateway::Gateway;
 use crate::infer::registry::Registry;
 use crate::infer::{Caller, Inference, MAX_REQUEST_BYTES};
 use crate::manifest::Manifest;
+use crate::peers::{PeerSpec, Peers};
 use crate::services::{Origin, ServiceError, Services};
 use crate::store::{Store, MAX_ENTRY_BYTES};
 use aether_core::scheduler::TaskPriority;
@@ -88,6 +96,7 @@ pub struct App {
     pub infer: Arc<Inference>,
     pub store: Arc<Store>,
     pub services: Arc<Services>,
+    pub peers: Arc<Peers>,
     pub auth: Arc<Auth>,
     pub started: Instant,
     pub tls_fingerprint: Arc<str>,
@@ -106,6 +115,8 @@ fn common_routes() -> Router<App> {
         .route("/a2a", get(a2a_cards))
         .route("/a2a/{name}/.well-known/agent-card.json", get(a2a_card))
         .route("/a2a/{name}", post(a2a))
+        .route("/v1/peers", get(list_peers))
+        .route("/v1/peers/{name}/tools", get(peer_tools))
         .route("/v1/events", get(events))
         .route("/v1/events/stream", get(event_stream))
         .route("/v1/chat/completions", post(chat).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)))
@@ -124,6 +135,8 @@ pub fn local_router(app: App) -> Router {
         .route("/v1/tokens", get(list_tokens).post(create_token))
         .route("/v1/tokens/{label}", delete(revoke_token))
         .route("/v1/services", post(install_service))
+        .route("/v1/peers/{name}", put(set_peer).delete(remove_peer))
+        .route("/v1/peers/{name}/call", post(call_peer))
         .route("/v1/services/{name}", delete(remove_service))
         .route("/v1/inference/config", put(set_inference_config))
         .route("/v1/inference/secrets/{name}", put(set_secret))
@@ -467,6 +480,61 @@ async fn cancel_task(State(app): State<App>, Path(id): Path<String>) -> Response
     match app.services.cancel(&id) {
         Some(task) => Json(task).into_response(),
         None => error(StatusCode::NOT_FOUND, "no such task"),
+    }
+}
+
+async fn list_peers(State(app): State<App>) -> Json<Value> {
+    Json(json!({ "peers": app.peers.list() }))
+}
+
+async fn set_peer(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    Json(spec): Json<PeerSpec>,
+) -> Response {
+    match app.peers.set(&name, spec) {
+        Ok(()) => Json(json!({ "peer": name })).into_response(),
+        Err(e) => error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn remove_peer(State(app): State<App>, Path(name): Path<String>) -> Response {
+    match app.peers.remove(&name) {
+        Ok(true) => Json(json!({ "removed": name })).into_response(),
+        Ok(false) => error(StatusCode::NOT_FOUND, "no such peer"),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn peer_tools(State(app): State<App>, Path(name): Path<String>) -> Response {
+    match app.peers.tools(&name).await {
+        Ok(tools) => {
+            let tools: Vec<Value> = tools
+                .into_iter()
+                .map(|t| json!({ "name": t.name, "description": t.description, "parameters": t.parameters }))
+                .collect();
+            Json(json!({ "tools": tools })).into_response()
+        }
+        Err(e) => error(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeerCall {
+    tool: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
+async fn call_peer(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    Json(call): Json<PeerCall>,
+) -> Response {
+    match app.peers.call(&name, &call.tool, &call.arguments, None).await {
+        Ok((text, is_error)) => Json(json!({ "text": text, "is_error": is_error })).into_response(),
+        Err(e) => error(StatusCode::BAD_GATEWAY, e),
     }
 }
 

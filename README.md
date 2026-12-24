@@ -60,6 +60,7 @@ An agent is described by a manifest and started with `aether agent run <file>`:
 
 ```toml
 name = "researcher"
+description = "Finds and summarises sources."   # optional; shown to other systems
 exec = ["/usr/bin/my-agent", "--task", "summarise"]
 
 [limits]
@@ -81,6 +82,9 @@ default = "fast"       # optional: what this agent gets when it asks for `defaul
 [store]
 read = ["notes"]       # namespaces of the semantic store it may read and search
 write = ["scratch"]    # namespaces it may write; writing does not imply reading
+
+[peers]
+allow = ["files"]      # other AI systems whose tools it may call (see below)
 
 [env]
 MODE = "fast"
@@ -150,12 +154,33 @@ is one event on a single ordered stream, kept in memory and appended to
 | `GET /v1/inference/local` | Model files on the machine, and which are loaded |
 | `POST /v1/embeddings` | OpenAI-compatible embeddings; `model` defaults to the alias `embed` |
 | `/v1/store`, `/v1/store/...` | The semantic store (see below) |
+| `/v1/services`, `/v1/tasks/{id}` | Services and their tasks (see below) |
+| `POST /mcp`, `/a2a/...` | MCP server and A2A endpoints for other AI systems |
+| `GET /v1/peers`, `GET /v1/peers/{name}/tools` | Other systems registered for agents to use |
 | `GET /v1/events?after=SEQ&limit=N` | Events after a sequence number |
 | `GET /v1/events/stream?after=SEQ` | WebSocket: history, then live events |
 
-Tokens are created on the machine itself (`aether token create <label>`) and cannot be
-managed over the network. Only their hashes are stored. A token grants full control of the
-machine's agents.
+Tokens are created on the machine itself and cannot be managed over the network. Only
+their hashes are stored. A token stands for one peer (a phone, a dashboard, another AI
+system) and carries scopes and, optionally, a limit on requests per minute:
+
+```
+aether token create phone                               # full control (scope admin)
+aether token create planner agents.run,store.read 120   # two scopes, 120 requests a minute
+aether token ls
+```
+
+| Scope | Allows |
+|---|---|
+| `models` | Chat, embeddings, listing models |
+| `store.read` | Reading, listing and searching the semantic store |
+| `store.write` | Writing, removing and pinning entries |
+| `agents.read` | Listing agents and services, logs, events |
+| `agents.run` | Giving tasks to services, also through MCP and A2A |
+| `admin` | All of the above, starting agents from any manifest, configuration |
+
+A request outside the token's scopes gets 403, one over its rate 429; both are recorded as
+`peer.denied` events. `GET /v1/status` needs only a valid token.
 
 ### Models
 
@@ -240,6 +265,64 @@ finish on the old model. Both are in memory during the change. A model server th
 crashes is started again by the next request. Unloading under memory pressure (rather
 than after idle time) is not implemented yet.
 
+## Working with other AI systems
+
+### Services: agents that take tasks
+
+A service is an agent kept on the machine under its name. Each task starts it with the
+task's text in `AETHER_TASK` and ends when it exits; the result is what it wrote, or what
+follows the last line starting with `ANSWER: ` (which is how `aether-agent` ends). A service
+runs one task at a time, in order, and keeps its `/work` directory between tasks.
+
+```
+aether service install researcher.toml     # an agent manifest; give it a description
+aether service ask researcher "Summarise /work/notes.txt"
+aether service ls
+```
+
+`POST /v1/services/{name}/tasks` with `{"input": "...", "wait_s": 30}` does the same over
+the API and returns the task; `GET /v1/tasks/{id}?wait_s=N` follows it and `DELETE` cancels
+it. Tasks are kept in memory (the last 256).
+
+### Inbound: MCP and A2A
+
+Other systems reach the machine on its HTTPS port with a token; what they see depends on
+the token's scopes.
+
+- **MCP** at `POST /mcp` (Streamable HTTP, protocol 2025-11-25 and the two before). Tools:
+  `status`; `store_search`, `store_list`, `store_read` (scope `store.read`); `store_write`
+  (`store.write`); one `agent_<service>` per service and `task_result` (`agents.run`). A
+  tool call waits up to 50 s for an agent; a longer task is collected with `task_result`.
+- **A2A** 0.3 (scope `agents.run`): each service is an agent with its card at
+  `/a2a/{service}/.well-known/agent-card.json` and JSON-RPC at `/a2a/{service}`
+  (`message/send`, `tasks/get`, `tasks/cancel`). `GET /a2a` lists the cards. One message is
+  one task; follow-up turns and streaming are not supported.
+
+The certificate is self-signed: clients pin its fingerprint (`aether status`) or are told
+to trust it. Agent cards are not public; they need a token like everything else.
+
+### Outbound: peers
+
+The operator registers the other systems whose tools agents may use:
+
+```
+echo "$KEY" | aether secret set files-key
+aether peer add files mcp https://tools.example.com/mcp files-key
+aether peer add planner a2a https://agents.example.com/planner
+aether peer tools files                    # what it offers
+aether peer call files read '{"path": "a.txt"}'
+```
+
+An agent with `[peers] allow = ["files", "planner"]` in its manifest gets their tools:
+every MCP tool as `files__<tool>`, an A2A agent as one tool, `planner__ask`. `aether-agent`
+offers them to its model next to its own. The control plane makes the calls, so the agent
+needs no network access and never holds a key; inside the sandbox they are plain HTTP at
+`http://aether/v1/peers` (`GET /tools`, `POST /call`). Each call is a `peer.call` event.
+
+Limits to know: a peer token's store scopes cover all namespaces; an A2A peer's card may
+name its endpoint only on the same host; OAuth for peers is not supported (bearer keys
+only); MCP resources, prompts and server-initiated requests are not used.
+
 ## Semantic store
 
 A place for agents and the operator to keep text and find it again by meaning. Entries are
@@ -321,7 +404,7 @@ perfectly; some need a query prefix for best results, which is not supported yet
 | `aether-usdf/` | Store building blocks: text chunking and the vector index (plus the earlier in-memory prototype, no longer used by the control plane) |
 | `aether-cluster/` | Gossip membership state machine |
 | `image/` | Image build (Dockerfile, assembly script, root overlay) and QEMU launcher |
-| `tests/` | Boot test; control-plane and sandbox test; inference router test; local model and agent test (real model); semantic store test (real embedding models) |
+| `tests/` | Boot test; control-plane and sandbox test; inference router test; local model and agent test (real model); semantic store test (real embedding models); interoperation test (MCP, A2A, token scopes) |
 | `tasks/todo.md` | Milestone checklist |
 
 ## Building and running
@@ -333,7 +416,7 @@ Python 3.
 ```bash
 make image            # build build/arm64/out/aether-arm64.img
 make run              # boot it in QEMU; the serial console is this terminal
-make test             # unit tests, lint, and the five tests that boot the image
+make test             # unit tests, lint, and the six tests that boot the image
 
 make image ARCH=amd64 # x86_64 image for UEFI PCs
 ```
@@ -358,7 +441,7 @@ to `/data` between runs.
 | M2 Control plane, sandboxed agents, event bus | Done |
 | M3 Inference service, model aliases and switching | Done except one check: a real local model serves sandboxed agents end to end; the Anthropic provider is tested against a stand-in only, real-service check pending a key |
 | M4 Persistent semantic store | Done: persistent store with semantic search, embedding-model change without downtime, size limit with eviction, read-only file view, per-agent namespaces. Tested in the VM with real embedding models, including a reboot |
-| M5 Interoperation with other AI systems (MCP, A2A) | Planned |
+| M5 Interoperation with other AI systems (MCP, A2A) | Done: tokens with scopes and rate limits; services; MCP server and A2A endpoints; outbound MCP and A2A peers as agent tools. Tested in the VM against stand-in external systems on the host, not yet against third-party MCP or A2A implementations |
 | M6 SSH, phone web app, voice and image | Planned |
 | M7 Dashboard: performance, evals, live agent view | Planned |
 | M8 Distributed operation | Planned |

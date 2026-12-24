@@ -29,6 +29,7 @@ use tokio::time::timeout;
 use crate::events::EventBus;
 use crate::infer::{Access, Caller, Inference, MAX_REQUEST_BYTES};
 use crate::manifest::{allows, split_host_port, HostRule};
+use crate::peers::Peers;
 use crate::store::{Store, MAX_ENTRY_BYTES};
 
 /// Host name of the machine's own model endpoint, as agents see it.
@@ -41,6 +42,9 @@ pub struct Services {
     pub models: Option<Arc<Access>>,
     pub store: Arc<Store>,
     pub store_access: crate::store::Access,
+    pub peers: Arc<Peers>,
+    /// The peers the manifest lists.
+    pub peers_allow: Vec<String>,
 }
 
 /// Port the proxy listens on inside every agent's namespace.
@@ -251,6 +255,35 @@ async fn serve_local(
         );
         client.write_all(head.as_bytes()).await?;
         return client.write_all(&reply.body).await;
+    }
+
+    // Tools of other AI systems; the control plane makes the calls.
+    match (method, path) {
+        ("GET", "/v1/peers/tools") => {
+            let offered = services.peers.agent_tools(&services.peers_allow).await;
+            return write_json(&mut client, "200 OK", &offered.to_string()).await;
+        }
+        ("POST", "/v1/peers/call") => {
+            let request: Value = serde_json::from_slice(&body).unwrap_or_default();
+            let (Some(peer), Some(tool)) = (request["peer"].as_str(), request["tool"].as_str())
+            else {
+                let why = "send {\"peer\", \"tool\", \"arguments\"}";
+                return respond_json(&mut client, "400 Bad Request", why).await;
+            };
+            if !services.peers_allow.iter().any(|allowed| allowed == peer) {
+                services.peers.refused(agent, peer, tool);
+                let why = format!("this agent may not use the peer '{peer}'");
+                return respond_json(&mut client, "403 Forbidden", &why).await;
+            }
+            return match services.peers.call(peer, tool, &request["arguments"], Some(agent)).await {
+                Ok((text, is_error)) => {
+                    let reply = json!({ "text": text, "is_error": is_error });
+                    write_json(&mut client, "200 OK", &reply.to_string()).await
+                }
+                Err(error) => respond_json(&mut client, "502 Bad Gateway", &error).await,
+            };
+        }
+        _ => {}
     }
 
     let Some(access) = &services.models else {

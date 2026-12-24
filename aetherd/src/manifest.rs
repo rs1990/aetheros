@@ -14,6 +14,9 @@
 //! [network]
 //! allow = ["api.example.com:443", "*.example.org:443"]
 //!
+//! [peers]
+//! allow = ["files"]      # other AI systems whose tools it may call
+//!
 //! [env]
 //! MODE = "fast"
 //! ```
@@ -41,6 +44,8 @@ pub struct Manifest {
     pub models: Models,
     #[serde(default)]
     pub store: StoreSpaces,
+    #[serde(default)]
+    pub peers: PeerAccess,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
 }
@@ -88,6 +93,14 @@ pub struct Models {
 pub struct StoreSpaces {
     pub read: Vec<String>,
     pub write: Vec<String>,
+}
+
+/// Other AI systems (registered with `aether peer add`) whose tools the
+/// agent may call, through `http://aether/v1/peers` in its sandbox.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PeerAccess {
+    pub allow: Vec<String>,
 }
 
 impl Manifest {
@@ -151,6 +164,13 @@ impl Manifest {
             spaces.read.iter().chain(&spaces.write).find(|ns| !crate::store::valid_namespace(ns))
         {
             return Err(format!("store: '{bad}' is not a namespace name"));
+        }
+        let peers = &self.peers.allow;
+        if peers.len() > 16 {
+            return Err("peers: at most 16 entries".into());
+        }
+        if let Some(bad) = peers.iter().find(|name| !crate::peers::valid_peer_name(name)) {
+            return Err(format!("peers: '{bad}' is not a peer name"));
         }
         self.host_rules().map(|_| ())
     }

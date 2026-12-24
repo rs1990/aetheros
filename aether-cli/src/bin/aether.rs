@@ -24,6 +24,14 @@ usage: aether <command>
   service ls                     list services
   service ask <name> <task>      give a service a task and print its result
   service rm <name>              remove a service
+  peer add <name> <mcp|a2a> <url> [secret]
+                                 register another AI system whose tools agents may use
+                                 (manifest: [peers] allow). secret: a key stored with
+                                 `secret set`, sent as a bearer token
+  peer ls                        list peers
+  peer tools <name>              the tools a peer offers
+  peer call <name> <tool> [json] call a peer's tool with JSON arguments
+  peer rm <name>                 remove a peer
   events [--after SEQ] [--limit N]   events as JSON lines, oldest first
   model ls                       aliases, models and providers
   model use <alias> <model>...   point an alias at a model (extra models are fallbacks)
@@ -38,7 +46,7 @@ usage: aether <command>
   store search <query> [ns]...   entries closest in meaning, best first
   store pin|unpin <ns> <path>    keep an entry when room is made, or stop keeping it
   store limit <megabytes>        size limit; the least recently used entries make room
-  secret set <name>              store a provider key, read from standard input
+  secret set <name>              store a provider or peer key, read from standard input
   token create <label> [scopes] [per-minute]
                                  create an API token (shown once). Scopes, separated by
                                  commas: admin (default), models, store.read, store.write,
@@ -75,6 +83,49 @@ fn run(args: &[&str]) -> Result<String, String> {
             ))
         }
         ["agent", "ls"] => Ok(format_agents(&json_call("GET", "/v1/agents", None)?)),
+        ["peer", "add", name, kind, url, secret @ ..] if secret.len() <= 1 => {
+            let mut body = json!({ "kind": kind, "url": url });
+            if let Some(secret) = secret.first() {
+                body["secret"] = json!(secret);
+            }
+            let path = format!("/v1/peers/{}", segment(name)?);
+            json_call("PUT", &path, Some(body.to_string().as_bytes()))?;
+            Ok(format!("added {name}\n"))
+        }
+        ["peer", "ls"] => {
+            let reply = json_call("GET", "/v1/peers", None)?;
+            let peers = reply["peers"].as_object().cloned().unwrap_or_default();
+            let line = |(name, peer): (&String, &Value)| {
+                let key = match peer["secret"].as_str() {
+                    Some(secret) => format!("  key: {secret}"),
+                    None => String::new(),
+                };
+                format!("{name:<24} {:<4} {}{key}\n", text(&peer["kind"]), text(&peer["url"]))
+            };
+            Ok(peers.iter().map(line).collect())
+        }
+        ["peer", "tools", name] => {
+            let reply = json_call("GET", &format!("/v1/peers/{}/tools", segment(name)?), None)?;
+            let tools = reply["tools"].as_array().cloned().unwrap_or_default();
+            let line =
+                |t: &Value| format!("{:<28} {}\n", text(&t["name"]), text(&t["description"]));
+            Ok(tools.iter().map(line).collect())
+        }
+        ["peer", "call", name, tool, arguments @ ..] if arguments.len() <= 1 => {
+            let arguments: Value = serde_json::from_str(arguments.first().unwrap_or(&"{}"))
+                .map_err(|e| format!("arguments: {e}"))?;
+            let body = json!({ "tool": tool, "arguments": arguments }).to_string();
+            let path = format!("/v1/peers/{}/call", segment(name)?);
+            let reply = json_call("POST", &path, Some(body.as_bytes()))?;
+            match reply["is_error"] == true {
+                true => Err(format!("the tool reported an error: {}", text(&reply["text"]))),
+                false => Ok(format!("{}\n", text(&reply["text"]))),
+            }
+        }
+        ["peer", "rm", name] => {
+            json_call("DELETE", &format!("/v1/peers/{}", segment(name)?), None)?;
+            Ok(format!("removed {name}\n"))
+        }
         ["service", "install", file] => {
             let manifest = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
             let service = json_call("POST", "/v1/services", Some(&manifest))?;

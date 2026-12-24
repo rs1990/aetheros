@@ -1092,6 +1092,13 @@ async fn through_proxy(rig: &Rig, models: Option<Arc<Access>>, request: String) 
             read: vec!["notes".into()],
             write: vec!["notes".into()],
         },
+        peers: crate::peers::Peers::load(
+            rig.dir.join("peers.toml"),
+            rig.infer.clone(),
+            rig.bus.clone(),
+        )
+        .unwrap(),
+        peers_allow: Vec::new(),
     });
     let proxy = tokio::spawn(crate::proxy::serve(
         listener,

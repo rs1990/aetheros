@@ -194,7 +194,12 @@ impl Inference {
             .map_err(|e| format!("save secret: {e}"))
     }
 
-    fn secret(&self, name: &str) -> Result<String, String> {
+    /// The HTTP client, shared with everything else that calls out.
+    pub fn client(&self) -> &HttpClient {
+        &self.client
+    }
+
+    pub fn secret(&self, name: &str) -> Result<String, String> {
         std::fs::read_to_string(self.secrets_dir.join(name))
             .map(|s| s.trim().to_owned())
             .map_err(|_| format!("no key stored for '{name}'"))

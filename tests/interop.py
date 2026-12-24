@@ -9,19 +9,26 @@ Boots the image in QEMU and proves, from this host as the other system:
     refused and recorded;
   * an MCP client lists the tools its token allows and calls an agent and
     the store through them;
-  * an A2A client reads the agent cards, round-trips a task and cancels one.
+  * an A2A client reads the agent cards, round-trips a task and cancels one;
+  * agents on the machine use an MCP server and an A2A agent on this host,
+    registered as peers: only with the manifest's permission, and without
+    ever holding the peer's key;
+  * the general-purpose agent offers a peer's tools to its model and calls
+    them (the model here is a scripted stand-in, so the result is exact).
 
     tests/interop.py <arm64|amd64> [disk image]
 """
 import hashlib
+import http.server
 import json
 import os
+import threading
 import sys
 import time
 import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from agents import STEP, Shell, https  # noqa: E402
+from agents import HOST_FROM_GUEST, STEP, Shell, https  # noqa: E402
 from boot import BOOT_TIMEOUT, READY, ROOT, Console  # noqa: E402
 
 SERVICES = {
@@ -33,6 +40,122 @@ SERVICES = {
 }
 
 
+PORT_EXTERNAL = int(os.environ.get("PORT_TEST_MODEL_A", "41053"))
+EXTERNAL = f"http://{HOST_FROM_GUEST}:{PORT_EXTERNAL}"
+EXTERNAL_KEY = "key-of-the-external-system"
+
+# The scripted model: asks for the peer's tool, then answers with its result.
+MODELS = f"""
+[providers.script]
+kind = "openai"
+base_url = "{EXTERNAL}/v1"
+
+[models.scripted]
+provider = "script"
+name = "scripted"
+
+[aliases]
+default = ["scripted"]
+"""
+
+
+def external_system():
+    """Another AI system on this host: an MCP server at /mcp, an A2A agent at
+    /agent, and (for the agent under test) a scripted model at /v1.
+    Returns the list of (path, method, Authorization) it has seen."""
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def reply(self, status, body=None, headers=()):
+            payload = json.dumps(body).encode() if body is not None else b""
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            for name, value in headers:
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def authorised(self):
+            return self.headers.get("Authorization") == f"Bearer {EXTERNAL_KEY}"
+
+        def do_GET(self):
+            seen.append((self.path, "GET", self.headers.get("Authorization")))
+            if self.path == "/agent/.well-known/agent-card.json" and self.authorised():
+                return self.reply(200, {"name": "helper", "description": "Reverses text.",
+                                        "url": f"{EXTERNAL}/agent", "protocolVersion": "0.3.0"})
+            self.reply(401 if not self.authorised() else 404, {"error": "no"})
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            method = request.get("method")
+            seen.append((self.path, method, self.headers.get("Authorization")))
+            if self.path == "/v1/chat/completions":
+                return self.reply(200, self.model(request))
+            if not self.authorised():
+                return self.reply(401, {"error": "a key is required"})
+            params = request.get("params") or {}
+            if self.path == "/mcp":
+                result, headers = self.mcp(method, params)
+                if result is None:
+                    return self.reply(202)
+            elif self.path == "/agent" and method == "message/send":
+                text = params["message"]["parts"][0]["text"]
+                result, headers = {"kind": "task", "id": "ext-1", "contextId": "ext-1",
+                                   "status": {"state": "completed"},
+                                   "artifacts": [{"artifactId": "a", "parts": [{"kind": "text", "text": text[::-1]}]}]}, ()
+            else:
+                return self.reply(404, {"error": "no"})
+            self.reply(200, {"jsonrpc": "2.0", "id": request["id"], "result": result}, headers)
+
+        def mcp(self, method, params):
+            if method == "initialize":
+                return ({"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                         "serverInfo": {"name": "external", "version": "1"}}, [("Mcp-Session-Id", "ext-session")])
+            if method == "notifications/initialized":
+                return None, ()
+            assert self.headers.get("Mcp-Session-Id") == "ext-session", dict(self.headers)
+            if method == "tools/list":
+                number = {"type": "number"}
+                return ({"tools": [{"name": "add", "description": "Adds two numbers.",
+                                    "inputSchema": {"type": "object", "properties": {"a": number, "b": number},
+                                                    "required": ["a", "b"]}}]}, ())
+            arguments = params.get("arguments", {})
+            if params["name"] != "add" or not all(isinstance(arguments.get(k), (int, float)) for k in "ab"):
+                return {"content": [{"type": "text", "text": "add needs numbers a and b"}], "isError": True}, ()
+            return {"content": [{"type": "text", "text": str(arguments["a"] + arguments["b"])}]}, ()
+
+        def model(self, request):
+            last = request["messages"][-1]
+            offered = [tool["function"]["name"] for tool in request.get("tools", [])]
+            if last["role"] == "tool":
+                message = {"role": "assistant", "content": f"The sum is {last['content']}."}
+            elif "ext__add" in offered:
+                call = {"id": "call-1", "type": "function",
+                        "function": {"name": "ext__add", "arguments": json.dumps({"a": 2, "b": 3})}}
+                message = {"role": "assistant", "content": "", "tool_calls": [call]}
+            else:
+                message = {"role": "assistant", "content": f"I have no adding tool, only {offered}."}
+            usage = {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25}
+            return {"choices": [{"message": message}], "usage": usage}
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", PORT_EXTERNAL), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return seen
+
+
+def through_proxy(method, path, body=None):
+    """Shell text that sends one request to the control plane from inside a sandbox."""
+    payload = json.dumps(body) if body is not None else ""
+    head = f"{method} http://aether{path} HTTP/1.1\\r\\nHost: aether\\r\\nContent-Type: application/json\\r\\nContent-Length: {len(payload)}\\r\\nConnection: close\\r\\n\\r\\n"
+    return f"printf '{head}%s' '{payload}' | busybox nc 127.0.0.1 3128; echo;"
+
+
 def rpc(path, token, method, params=None):
     """One JSON-RPC call; returns (HTTP status, reply)."""
     body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}
@@ -42,6 +165,7 @@ def rpc(path, token, method, params=None):
 def main():
     arch = sys.argv[1]
     step = STEP[arch]
+    external = external_system()
     console = Console([os.path.join(ROOT, "image", "qemu.sh"), arch] + sys.argv[2:])
     report = {}
     try:
@@ -205,6 +329,81 @@ def main():
         # The service is free again.
         assert sh.ok("aether service ask count x").strip() == "task 3"
 
+        # --- Outbound: this machine's agents use other systems ------------
+        sh.ok(f"echo {EXTERNAL_KEY} | aether secret set ext-key")
+        assert "added ext" in sh.ok(f"aether peer add ext mcp {EXTERNAL}/mcp ext-key")
+        assert "added helper" in sh.ok(f"aether peer add helper a2a {EXTERNAL}/agent ext-key")
+        assert "added nokey" in sh.ok(f"aether peer add nokey mcp {EXTERNAL}/mcp")
+        code, output = sh.run("aether peer add Bad mcp ftp://x")
+        assert code != 0, output
+        listing = sh.ok("aether peer ls")
+        assert f"mcp  {EXTERNAL}/mcp  key: ext-key" in listing and "helper" in listing, listing
+        assert "add" in sh.ok("aether peer tools ext") and "Adds two numbers." in sh.ok("aether peer tools ext")
+        assert "ask" in sh.ok("aether peer tools helper") and "Reverses text." in sh.ok("aether peer tools helper")
+        started = time.monotonic()
+        assert sh.ok("""aether peer call ext add '{"a": 2, "b": 40}'""").strip() == "42"
+        report["peer_call_ms"] = round((time.monotonic() - started) * 1000)
+        assert sh.ok("""aether peer call helper ask '{"message": "stressed"}'""").strip() == "desserts"
+        code, output = sh.run("""aether peer call ext add '{"a": "x"}'""")
+        assert code != 0 and "add needs numbers" in output, output
+        code, output = sh.run("aether peer tools nokey")
+        assert code != 0 and "401" in output, output
+
+        # A sandboxed agent with `ext` in its manifest, and no network access.
+        script = (
+            through_proxy("GET", "/v1/peers/tools")
+            + through_proxy("POST", "/v1/peers/call", {"peer": "ext", "tool": "add", "arguments": {"a": 20, "b": 22}})
+            + through_proxy("POST", "/v1/peers/call", {"peer": "helper", "tool": "ask", "arguments": {"message": "x"}})
+            + 'echo "url=$AETHER_PEERS_URL";'
+            + f" busybox wget -q -T 3 -O - {EXTERNAL}/mcp 2>&1; echo \" direct=$?\";"
+            + " env | grep -c ext-key;"
+        )
+        caller = sh.manifest("caller", script, '[peers]\nallow = ["ext"]\n')
+        sh.ok(f"aether agent run {caller}")
+        sh.wait_exit("caller")
+        out = sh.ok("aether agent logs caller")
+        assert '"name":"ext__add"' in out and '"peer":"ext"' in out and "helper" not in out.split("url=")[0].split("403")[0], out
+        assert '{"is_error":false,"text":"42"}' in out, out
+        assert "403 Forbidden" in out and "may not use the peer 'helper'" in out, out
+        assert "url=http://aether/v1/peers" in out, out
+        assert "direct=0" not in out, "the agent reached the peer directly"
+        assert EXTERNAL_KEY not in out, "the peer's key reached the sandbox"
+        # Without [peers], nothing is offered.
+        script = through_proxy("GET", "/v1/peers/tools") + 'echo "url=[$AETHER_PEERS_URL]";'
+        sh.ok(f"aether agent run {sh.manifest('nopeers', script)}")
+        sh.wait_exit("nopeers")
+        out = sh.ok("aether agent logs nopeers")
+        assert '{"errors":[],"tools":[]}' in out and "url=[]" in out, out
+
+        # The general-purpose agent, as a service: its model is offered the
+        # peer's tool, calls it, and answers with the result.
+        sh.write("/tmp/models.toml", MODELS)
+        sh.ok("aether model config /tmp/models.toml")
+        adder = (
+            'name = "adder"\ndescription = "Adds numbers with an external tool."\n'
+            'exec = ["/usr/bin/aether-agent"]\n[models]\nallow = ["default"]\n[peers]\nallow = ["ext"]\n'
+        )
+        sh.write("/tmp/adder.toml", adder)
+        sh.ok("aether service install /tmp/adder.toml")
+        started = time.monotonic()
+        assert sh.ok("aether service ask adder add two and three").strip() == "The sum is 5."
+        report["agent_peer_ms"] = round((time.monotonic() - started) * 1000)
+        # The whole chain: an external A2A client -> an agent here -> an external MCP tool.
+        chain = rpc("/a2a/adder", runner, "message/send", message("add two and three", True))[1]["result"]
+        assert chain["artifacts"][0]["parts"][0]["text"] == "The sum is 5.", chain
+        # The same agent without the peer has no such tool.
+        sh.write("/tmp/plain.toml", adder.replace("adder", "plain").replace('[peers]\nallow = ["ext"]\n', ""))
+        sh.ok("aether service install /tmp/plain.toml")
+        assert "I have no adding tool" in sh.ok("aether service ask plain add two and three")
+
+        # The external system saw the key on every MCP and A2A request, and one
+        # MCP session reused across all of them.
+        peer_requests = [r for r in external if r[0] in ("/mcp", "/agent", "/agent/.well-known/agent-card.json")]
+        with_key = [r for r in peer_requests if r[2] == f"Bearer {EXTERNAL_KEY}"]
+        assert len(peer_requests) - len(with_key) == 1, "only the peer registered without a key came without one"
+        assert [r[1] for r in external if r[0] == "/mcp"].count("initialize") == 2, external
+        assert all(r[2] is None for r in external if r[0] == "/v1/chat/completions"), "the model got no peer key"
+
         # --- Everything is on the event bus -----------------------------
         events = sh.json_lines("aether events --limit 1000")
 
@@ -222,6 +421,12 @@ def main():
         assert seen("peer.denied", peer=None, reason="no valid token")
         assert seen("token.created", label="mcp-peer", scopes=["agents.run", "store.read"])
         assert "hello from MCP" not in json.dumps(events), "task texts are not logged"
+        assert [e for e in seen("peer.call", peer="ext", tool="add", ok=True) if e.get("agent") == "caller"]
+        assert [e for e in seen("peer.call", peer="ext", tool="add", ok=True) if e.get("agent") == "adder"]
+        assert seen("peer.call", peer="helper", tool="ask", ok=True)
+        assert [e for e in seen("peer.denied", peer="helper") if e.get("agent") == "caller"]
+        assert seen("peer.added", peer="ext")[0]["data"]["kind"] == "mcp"
+        assert EXTERNAL_KEY not in json.dumps(events), "keys are not logged"
 
         # --- Services and tokens survive a control-plane restart --------
         old = sh.ok("pidof aetherd").strip()
@@ -232,10 +437,15 @@ def main():
             time.sleep(0.2)
         else:
             raise AssertionError("aetherd was not restarted")
-        assert sh.ok("aether service ls") == listing_before_restart(sh, SERVICES)
+        after = sh.ok("aether service ls")
+        assert all(f"{name:<24} {SERVICES[name][0]}\n" in after for name in SERVICES), after
+        assert "adder" in after
         assert call(runner, "agent_count", task="x") == ("ok", "task 4")
         assert "removed broken" in sh.ok("aether service rm broken")
         assert "agent_broken" not in tools(runner)
+        assert "ext" in sh.ok("aether peer ls"), "peers survive the restart"
+        assert sh.ok("""aether peer call ext add '{"a": 1, "b": 1}'""").strip() == "2"
+        assert "removed nokey" in sh.ok("aether peer rm nokey") and "nokey" not in sh.ok("aether peer ls")
         assert https("/a2a/broken/.well-known/agent-card.json", runner)[0] == 404
         assert "revoked" in sh.ok("aether token revoke mcp-peer")
         assert rpc("/mcp", runner, "tools/list")[0] == 401
@@ -254,11 +464,9 @@ def main():
     print(f"  a task             {report['task_ms']} ms through the CLI")
     print(f"  MCP agent call     {report['mcp_call_ms']} ms from this host")
     print(f"  A2A task           {report['a2a_task_ms']} ms from this host")
+    print(f"  peer tool call     {report['peer_call_ms']} ms through the CLI")
+    print(f"  agent + peer tool  {report['agent_peer_ms']} ms (two model turns and one tool call)")
     return 0
-
-
-def listing_before_restart(sh, services):
-    return "".join(f"{name:<24} {services[name][0]}\n" for name in sorted(services))
 
 
 if __name__ == "__main__":

@@ -25,6 +25,7 @@ use crate::cgroup::{self, Stats};
 use crate::events::{now_ms, EventBus};
 use crate::infer::{Access, Inference};
 use crate::manifest::{Limits, Manifest};
+use crate::peers::Peers;
 use crate::proxy;
 use crate::sandbox;
 use crate::services::{Finished, MAX_OUTPUT_BYTES};
@@ -113,6 +114,7 @@ pub struct Agents {
     bus: Arc<EventBus>,
     infer: Arc<Inference>,
     store: Arc<Store>,
+    peers: Arc<Peers>,
     /// Persistent per-agent directories.
     data_dir: PathBuf,
     /// Mount points for sandbox roots.
@@ -127,6 +129,7 @@ impl Agents {
         bus: Arc<EventBus>,
         infer: Arc<Inference>,
         store: Arc<Store>,
+        peers: Arc<Peers>,
         data_dir: PathBuf,
         run_dir: PathBuf,
     ) -> std::io::Result<Self> {
@@ -138,6 +141,7 @@ impl Agents {
             bus,
             infer,
             store,
+            peers,
             data_dir,
             run_dir,
             launch: tokio::sync::Mutex::new(()),
@@ -228,6 +232,8 @@ impl Agents {
                 read: manifest.store.read.clone(),
                 write: manifest.store.write.clone(),
             },
+            peers: self.peers.clone(),
+            peers_allow: manifest.peers.allow.clone(),
         });
         let proxy = tokio::spawn(proxy::serve(
             listener,
@@ -255,6 +261,7 @@ impl Agents {
                     "exec": manifest.exec, "network_allow": manifest.network.allow,
                     "models_allow": manifest.models.allow,
                     "store_read": manifest.store.read, "store_write": manifest.store.write,
+                    "peers_allow": manifest.peers.allow,
                     "token_budget": manifest.models.token_budget }),
         );
 
@@ -355,6 +362,9 @@ impl Agents {
         let model_url = format!("http://{}/v1", proxy::MODEL_HOST);
         env.insert("AETHER_MODEL_URL".into(), model_url.clone());
         env.insert("AETHER_STORE_URL".into(), format!("{model_url}/store"));
+        if !manifest.peers.allow.is_empty() {
+            env.insert("AETHER_PEERS_URL".into(), format!("{model_url}/peers"));
+        }
         env.entry("OPENAI_BASE_URL".into()).or_insert(model_url);
         env.entry("OPENAI_API_KEY".into()).or_insert_with(|| "not-needed".into());
         env.insert("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into());

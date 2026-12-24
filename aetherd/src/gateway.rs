@@ -33,7 +33,8 @@ const MCP_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 /// after a minute. A longer task is collected with `task_result`.
 const TOOL_WAIT: Duration = Duration::from_secs(50);
 /// Longest a blocking A2A `message/send` waits; then the client polls.
-const A2A_WAIT: Duration = Duration::from_secs(120);
+/// Well under the two minutes this system itself waits for a peer's reply.
+const A2A_WAIT: Duration = Duration::from_secs(60);
 
 // JSON-RPC and A2A error codes.
 const PARSE_ERROR: i64 = -32700;

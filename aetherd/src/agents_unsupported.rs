@@ -30,6 +30,7 @@ impl Agents {
         _: Arc<EventBus>,
         _: Arc<crate::infer::Inference>,
         _: Arc<crate::store::Store>,
+        _: Arc<crate::peers::Peers>,
         _: PathBuf,
         _: PathBuf,
     ) -> std::io::Result<Self> {

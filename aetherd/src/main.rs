@@ -17,6 +17,7 @@ mod events;
 mod gateway;
 mod infer;
 mod manifest;
+mod peers;
 mod proxy;
 mod services;
 mod store;
@@ -147,11 +148,14 @@ async fn serve() -> Result<(), String> {
             }
         }
     };
+    let peers =
+        peers::Peers::load(data_dir.join("etc/peers.toml"), app_infer.clone(), bus.clone())?;
     let agents = Arc::new(
         agents::Agents::new(
             bus.clone(),
             app_infer.clone(),
             store.clone(),
+            peers.clone(),
             data_dir.join("agents"),
             run_dir.join("sandbox"),
         )
@@ -167,6 +171,7 @@ async fn serve() -> Result<(), String> {
         infer: app_infer.clone(),
         store,
         services,
+        peers,
         agents: agents.clone(),
         bus: bus.clone(),
         auth,

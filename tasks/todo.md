@@ -156,17 +156,31 @@ and a rate limit and all protocols share them. Outbound, the operator registers 
 (MCP servers, A2A agents); agents listed for them in their manifest get the peers' tools
 through the proxy, and credentials never enter a sandbox.
 
-- [ ] Gateway: tokens with scopes (`admin`, `models`, `store.read`, `store.write`,
+- [x] Gateway: tokens with scopes (`admin`, `models`, `store.read`, `store.write`,
       `agents.read`, `agents.run`) and a per-minute rate limit; refusals on the event bus
-- [ ] Services: agents kept on the machine that take a task and return a result
+- [x] Services: agents kept on the machine that take a task and return a result
       (`aether service install|ls|rm|ask`, `POST /v1/services/{name}/tasks`, `GET /v1/tasks/{id}`)
-- [ ] MCP server at `/mcp` (Streamable HTTP): tools for status, the store and one per service
-- [ ] A2A: agent card and JSON-RPC endpoint per service (`message/send`, `tasks/get`,
+- [x] MCP server at `/mcp` (Streamable HTTP): tools for status, the store and one per service
+- [x] A2A: agent card and JSON-RPC endpoint per service (`message/send`, `tasks/get`,
       `tasks/cancel`)
-- [ ] Outbound peers: registry (`aether peer add|ls|rm|tools`), MCP client and A2A client in
-      the control plane; manifest `[peers] allow`; `aether-agent` offers their tools to the model
-- [ ] Done: an external MCP client lists and calls an AetherOS agent; an AetherOS agent calls
-      a tool on an external MCP server; an A2A task round-trips; an unauthorised peer is refused
+- [x] Outbound peers: registry (`aether peer add|ls|rm|tools|call`), MCP client and A2A
+      client in the control plane; manifest `[peers] allow`; `aether-agent` offers their
+      tools to the model
+- [x] Done: an external MCP client lists and calls an AetherOS agent; an AetherOS agent calls
+      a tool on an external MCP server; an A2A task round-trips; an unauthorised peer is
+      refused (`make test-interop`)
+
+Measured (arm64 VM, 2026-12-24): a task through a service 19-24 ms; MCP agent call from the
+host 31 ms; A2A task 30 ms; peer tool call 2 ms; agent with a peer tool (two model turns)
+29 ms with a scripted model.
+
+Not done, by choice or for later:
+- [ ] Tested only against stand-ins written for the test, not third-party MCP/A2A software
+- [ ] A2A streaming (`message/stream`), multi-turn tasks, push notifications
+- [ ] MCP resources, prompts, sampling; OAuth for peers (bearer keys only)
+- [ ] Per-peer store namespaces (store scopes cover all namespaces)
+- [ ] Tasks are in memory only (last 256); lost at a control-plane restart
+- [ ] Rate limits count requests, not model tokens
 
 ## M6. Interaction
 - [ ] QR pairing for the phone (URL, TLS certificate fingerprint, one-time token)
