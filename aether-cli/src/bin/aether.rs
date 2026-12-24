@@ -34,8 +34,11 @@ usage: aether <command>
   store pin|unpin <ns> <path>    keep an entry when room is made, or stop keeping it
   store limit <megabytes>        size limit; the least recently used entries make room
   secret set <name>              store a provider key, read from standard input
-  token create <label>           create an API token (shown once)
-  token ls                       list token labels
+  token create <label> [scopes] [per-minute]
+                                 create an API token (shown once). Scopes, separated by
+                                 commas: admin (default), models, store.read, store.write,
+                                 agents.read, agents.run. Requests per minute: 0 = no limit
+  token ls                       list tokens with their scopes and limits
   token revoke <label>           revoke a token";
 
 fn main() -> ExitCode {
@@ -212,15 +215,35 @@ fn run(args: &[&str]) -> Result<String, String> {
             json_call("PUT", &path, Some(key.as_bytes()))?;
             Ok(format!("stored {name}\n"))
         }
-        ["token", "create", label] => {
-            let body = json!({ "label": label }).to_string();
-            let reply = json_call("POST", "/v1/tokens", Some(body.as_bytes()))?;
+        ["token", "create", label, options @ ..] if options.len() <= 2 => {
+            let mut body = json!({ "label": label });
+            if let Some(scopes) = options.first() {
+                body["scopes"] = scopes.split(',').collect();
+            }
+            if let Some(rate) = options.get(1) {
+                let rate: u32 = rate.parse().map_err(|_| "per-minute must be a whole number")?;
+                body["rate_per_min"] = rate.into();
+            }
+            let reply = json_call("POST", "/v1/tokens", Some(body.to_string().as_bytes()))?;
             Ok(format!("{}\n", text(&reply["token"])))
         }
         ["token", "ls"] => {
             let reply = json_call("GET", "/v1/tokens", None)?;
             let tokens = reply["tokens"].as_array().cloned().unwrap_or_default();
-            Ok(tokens.iter().map(|t| format!("{}\n", text(&t["label"]))).collect())
+            let line = |t: &Value| {
+                let scopes: Vec<&str> = t["scopes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let rate = match t["rate_per_min"].as_u64() {
+                    Some(0) | None => "no limit".to_owned(),
+                    Some(rate) => format!("{rate}/min"),
+                };
+                format!("{:<20} {:<10} {}\n", text(&t["label"]), rate, scopes.join(","))
+            };
+            Ok(tokens.iter().map(line).collect())
         }
         ["token", "revoke", label] => {
             json_call("DELETE", &format!("/v1/tokens/{}", segment(label)?), None)?;

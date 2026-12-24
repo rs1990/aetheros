@@ -25,9 +25,13 @@
 //!   PUT    /v1/inference/secrets/{name}    body: the provider key
 //!   *      /v1/store...          the semantic store; routes in `Store::handle`
 //!   GET    /v1/tokens
-//!   POST   /v1/tokens            body: {"label": "..."}
+//!   POST   /v1/tokens            body: {"label": "...", "scopes"?: [...], "rate_per_min"?: N}
 //!   DELETE /v1/tokens/{label}
+//!
+//! On the network listener a token's scopes decide which routes it may
+//! use (`required_scope`), and its rate limit how often.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -142,11 +146,71 @@ fn presented_token(req: &Request) -> Option<String> {
         .map(|(_, value)| value.to_owned())
 }
 
-async fn require_token(State(app): State<App>, req: Request, next: Next) -> Response {
-    match presented_token(&req) {
-        Some(token) if app.auth.verify(&token) => next.run(req).await,
-        _ => error(StatusCode::UNAUTHORIZED, "a valid bearer token is required"),
+/// The scope a token needs for a request; `None` when any valid token will
+/// do. Routes not named here change the machine and need `admin`.
+fn required_scope(method: &str, path: &str) -> Option<&'static str> {
+    let store_entry = path.starts_with("/v1/store/entries/");
+    Some(match (method, path) {
+        (_, "/v1/status") => return None,
+        ("GET", "/v1/agents" | "/v1/events" | "/v1/events/stream") => "agents.read",
+        ("GET", _) if path.starts_with("/v1/agents/") => "agents.read",
+        ("POST", "/v1/chat/completions" | "/v1/embeddings") => "models",
+        ("GET", "/v1/models" | "/v1/inference" | "/v1/inference/local") => "models",
+        ("POST", "/v1/store/search") => "store.read",
+        ("GET", _) if store_entry => "store.read",
+        ("PUT" | "DELETE", _) if store_entry || path.starts_with("/v1/store/pins/") => {
+            "store.write"
+        }
+        _ => "admin",
+    })
+}
+
+/// Unknown tokens are reported at most this often, so that guessing
+/// cannot fill the event log.
+const UNKNOWN_TOKEN_REPORT_MS: u64 = 1000;
+
+/// Record that a request from the network was refused.
+fn report_denied(app: &App, peer: Option<&str>, request: &str, reason: &str) {
+    static LAST_UNKNOWN_MS: AtomicU64 = AtomicU64::new(0);
+    if peer.is_none() {
+        let now = crate::events::now_ms();
+        let last = LAST_UNKNOWN_MS.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < UNKNOWN_TOKEN_REPORT_MS
+            || LAST_UNKNOWN_MS
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
     }
+    app.bus.emit(
+        "peer.denied",
+        None,
+        json!({ "peer": peer, "request": request, "reason": reason }),
+    );
+}
+
+async fn require_token(State(app): State<App>, mut req: Request, next: Next) -> Response {
+    let request = format!("{} {}", req.method(), req.uri().path());
+    let Some(peer) = presented_token(&req).and_then(|token| app.auth.verify(&token)) else {
+        report_denied(&app, None, &request, "no valid token");
+        return error(StatusCode::UNAUTHORIZED, "a valid bearer token is required");
+    };
+    if let Err(wait_s) = app.auth.admit(&peer) {
+        report_denied(&app, Some(&peer.label), &request, "rate limit");
+        let message = format!("rate limit of {} requests a minute reached", peer.rate_per_min);
+        let mut refusal = error(StatusCode::TOO_MANY_REQUESTS, message);
+        refusal.headers_mut().insert(header::RETRY_AFTER, wait_s.into());
+        return refusal;
+    }
+    if let Some(scope) = required_scope(req.method().as_str(), req.uri().path()) {
+        if !peer.allows(scope) {
+            report_denied(&app, Some(&peer.label), &request, &format!("needs scope {scope}"));
+            return error(StatusCode::FORBIDDEN, format!("this token lacks the scope '{scope}'"));
+        }
+    }
+    req.extensions_mut().insert(peer);
+    next.run(req).await
 }
 
 /// Resident memory of this process in kB, from `/proc/self/status`.
@@ -445,14 +509,22 @@ async fn list_tokens(State(app): State<App>) -> Json<Value> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct NewToken {
     label: String,
+    /// Defaults to full control.
+    scopes: Option<Vec<String>>,
+    #[serde(default)]
+    rate_per_min: u32,
 }
 
 async fn create_token(State(app): State<App>, Json(body): Json<NewToken>) -> Response {
-    match app.auth.create(&body.label) {
+    let scopes = body.scopes.unwrap_or_else(|| vec!["admin".to_owned()]);
+    match app.auth.create(&body.label, &scopes, body.rate_per_min) {
         Ok(token) => {
-            app.bus.emit("token.created", None, json!({ "label": body.label }));
+            let details =
+                json!({ "label": body.label, "scopes": scopes, "rate_per_min": body.rate_per_min });
+            app.bus.emit("token.created", None, details);
             (StatusCode::CREATED, Json(json!({ "label": body.label, "token": token })))
                 .into_response()
         }
@@ -468,5 +540,36 @@ async fn revoke_token(State(app): State<App>, Path(label): Path<String>) -> Resp
         }
         Ok(false) => error(StatusCode::NOT_FOUND, "no such token"),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::required_scope;
+
+    #[test]
+    fn routes_map_to_scopes() {
+        let cases = [
+            ("GET", "/v1/status", None),
+            ("GET", "/v1/agents", Some("agents.read")),
+            ("GET", "/v1/agents/a/logs", Some("agents.read")),
+            ("GET", "/v1/events/stream", Some("agents.read")),
+            ("POST", "/v1/agents", Some("admin")),
+            ("DELETE", "/v1/agents/a", Some("admin")),
+            ("POST", "/v1/chat/completions", Some("models")),
+            ("GET", "/v1/models", Some("models")),
+            ("PUT", "/v1/inference/aliases/default", Some("admin")),
+            ("POST", "/v1/store/search", Some("store.read")),
+            ("GET", "/v1/store/entries/notes", Some("store.read")),
+            ("GET", "/v1/store/entries/notes/a.txt", Some("store.read")),
+            ("PUT", "/v1/store/entries/notes/a.txt", Some("store.write")),
+            ("DELETE", "/v1/store/pins/notes/a.txt", Some("store.write")),
+            ("GET", "/v1/store", Some("admin")),
+            ("PUT", "/v1/store/limit", Some("admin")),
+            ("POST", "/v1/anything/new", Some("admin")),
+        ];
+        for (method, path, scope) in cases {
+            assert_eq!(required_scope(method, path), scope, "{method} {path}");
+        }
     }
 }

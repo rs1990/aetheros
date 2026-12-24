@@ -150,12 +150,21 @@ Not done, by choice or for later:
 - [ ] `aether-usdf` still carries the unused prototype modules (vector, vfs, retention)
 
 ## M5. Interoperation with other AI systems
-- [ ] MCP client: agents use external MCP servers as tools, gated by the agent manifest
-- [ ] MCP server: AetherOS exposes its agents, store and status to external AI clients
-- [ ] A2A (Agent2Agent): publish agent cards, accept tasks from and delegate tasks to
-      external agent systems
-- [ ] All inbound interop goes through one authenticated gateway with per-peer tokens, scopes
-      and rate limits; all traffic lands on the event bus
+
+Design: every other system is a *peer* with its own token. Inbound, a token carries scopes
+and a rate limit and all protocols share them. Outbound, the operator registers peers
+(MCP servers, A2A agents); agents listed for them in their manifest get the peers' tools
+through the proxy, and credentials never enter a sandbox.
+
+- [ ] Gateway: tokens with scopes (`admin`, `models`, `store.read`, `store.write`,
+      `agents.read`, `agents.run`) and a per-minute rate limit; refusals on the event bus
+- [ ] Services: agents kept on the machine that take a task and return a result
+      (`aether service install|ls|rm|ask`, `POST /v1/services/{name}/tasks`, `GET /v1/tasks/{id}`)
+- [ ] MCP server at `/mcp` (Streamable HTTP): tools for status, the store and one per service
+- [ ] A2A: agent card and JSON-RPC endpoint per service (`message/send`, `tasks/get`,
+      `tasks/cancel`)
+- [ ] Outbound peers: registry (`aether peer add|ls|rm|tools`), MCP client and A2A client in
+      the control plane; manifest `[peers] allow`; `aether-agent` offers their tools to the model
 - [ ] Done: an external MCP client lists and calls an AetherOS agent; an AetherOS agent calls
       a tool on an external MCP server; an A2A task round-trips; an unauthorised peer is refused
 
