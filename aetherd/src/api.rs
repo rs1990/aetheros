@@ -10,6 +10,21 @@
 //!   GET    /v1/events?after=SEQ&limit=N
 //!   GET    /v1/events/stream?after=SEQ      WebSocket, one event per message
 //!
+//! Services (agents that take a task and return a result):
+//!   GET    /v1/services
+//!   POST   /v1/services/{name}/tasks   body: {"input": "...", "wait_s"?: N}; the task,
+//!                                      finished if it ended within `wait_s` (default 0)
+//!   GET    /v1/tasks/{id}?wait_s=N
+//!   DELETE /v1/tasks/{id}              cancel
+//!   POST   /v1/services                body: manifest (TOML); local socket only
+//!   DELETE /v1/services/{name}         local socket only
+//!
+//! For other AI systems (see `gateway`):
+//!   POST   /mcp                        MCP server
+//!   GET    /a2a                        A2A agent cards, one per service
+//!   GET    /a2a/{name}/.well-known/agent-card.json
+//!   POST   /a2a/{name}                 A2A JSON-RPC
+//!
 //! Inference (OpenAI-compatible, so other systems can use this machine as
 //! a model backend):
 //!   POST   /v1/chat/completions  `model` is an alias or a model name;
@@ -44,17 +59,20 @@ use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post, put};
+use axum::Extension;
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::agents::{AgentError, Agents};
-use crate::auth::Auth;
+use crate::auth::{Auth, Peer};
 use crate::events::EventBus;
+use crate::gateway::Gateway;
 use crate::infer::registry::Registry;
 use crate::infer::{Caller, Inference, MAX_REQUEST_BYTES};
 use crate::manifest::Manifest;
+use crate::services::{Origin, ServiceError, Services};
 use crate::store::{Store, MAX_ENTRY_BYTES};
 use aether_core::scheduler::TaskPriority;
 
@@ -69,6 +87,7 @@ pub struct App {
     pub bus: Arc<EventBus>,
     pub infer: Arc<Inference>,
     pub store: Arc<Store>,
+    pub services: Arc<Services>,
     pub auth: Arc<Auth>,
     pub started: Instant,
     pub tls_fingerprint: Arc<str>,
@@ -80,6 +99,13 @@ fn common_routes() -> Router<App> {
         .route("/v1/agents", get(list_agents).post(run_agent))
         .route("/v1/agents/{name}", get(get_agent).delete(stop_agent))
         .route("/v1/agents/{name}/logs", get(agent_logs))
+        .route("/v1/services", get(list_services))
+        .route("/v1/services/{name}/tasks", post(submit_task))
+        .route("/v1/tasks/{id}", get(get_task).delete(cancel_task))
+        .route("/mcp", post(mcp).layer(DefaultBodyLimit::max(MAX_ENTRY_BYTES + 4096)))
+        .route("/a2a", get(a2a_cards))
+        .route("/a2a/{name}/.well-known/agent-card.json", get(a2a_card))
+        .route("/a2a/{name}", post(a2a))
         .route("/v1/events", get(events))
         .route("/v1/events/stream", get(event_stream))
         .route("/v1/chat/completions", post(chat).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)))
@@ -97,6 +123,8 @@ pub fn local_router(app: App) -> Router {
     common_routes()
         .route("/v1/tokens", get(list_tokens).post(create_token))
         .route("/v1/tokens/{label}", delete(revoke_token))
+        .route("/v1/services", post(install_service))
+        .route("/v1/services/{name}", delete(remove_service))
         .route("/v1/inference/config", put(set_inference_config))
         .route("/v1/inference/secrets/{name}", put(set_secret))
         .route("/v1/inference/models", post(pull_model))
@@ -152,8 +180,16 @@ fn required_scope(method: &str, path: &str) -> Option<&'static str> {
     let store_entry = path.starts_with("/v1/store/entries/");
     Some(match (method, path) {
         (_, "/v1/status") => return None,
+        // Each MCP tool has its own scope.
+        (_, "/mcp") => return None,
+        _ if path == "/a2a" || path.starts_with("/a2a/") => "agents.run",
         ("GET", "/v1/agents" | "/v1/events" | "/v1/events/stream") => "agents.read",
         ("GET", _) if path.starts_with("/v1/agents/") => "agents.read",
+        ("GET", "/v1/services") => "agents.read",
+        ("POST", _) if path.starts_with("/v1/services/") && path.ends_with("/tasks") => {
+            "agents.run"
+        }
+        ("GET" | "DELETE", _) if path.starts_with("/v1/tasks/") => "agents.run",
         ("POST", "/v1/chat/completions" | "/v1/embeddings") => "models",
         ("GET", "/v1/models" | "/v1/inference" | "/v1/inference/local") => "models",
         ("POST", "/v1/store/search") => "store.read",
@@ -224,8 +260,12 @@ fn own_rss_kb() -> u64 {
 }
 
 async fn status(State(app): State<App>) -> Json<Value> {
+    Json(status_json(&app))
+}
+
+fn status_json(app: &App) -> Value {
     let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
-    Json(json!({
+    json!({
         "version": env!("CARGO_PKG_VERSION"),
         "hostname": hostname.trim(),
         "uptime_s": app.started.elapsed().as_secs(),
@@ -237,7 +277,86 @@ async fn status(State(app): State<App>) -> Json<Value> {
             "dropped_log_lines": app.bus.dropped_log_lines(),
         },
         "tls_fingerprint_sha256": &*app.tls_fingerprint,
-    }))
+    })
+}
+
+/// A JSON-RPC reply; a notification is acknowledged without one.
+fn rpc_response(reply: Option<Value>) -> Response {
+    match reply {
+        Some(reply) => Json(reply).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+async fn mcp(State(app): State<App>, peer: Option<Extension<Peer>>, body: Bytes) -> Response {
+    let status = || status_json(&app);
+    let gateway = Gateway {
+        services: &app.services,
+        store: &app.store,
+        bus: &app.bus,
+        peer: peer.as_deref(),
+        status: &status,
+    };
+    rpc_response(gateway.mcp(&body).await)
+}
+
+/// This machine's address as the caller reached it.
+fn base_url(headers: &HeaderMap) -> String {
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("localhost");
+    format!("https://{host}")
+}
+
+async fn a2a_cards(
+    State(app): State<App>,
+    peer: Option<Extension<Peer>>,
+    headers: HeaderMap,
+) -> Json<Value> {
+    let status = || Value::Null;
+    let gateway = Gateway {
+        services: &app.services,
+        store: &app.store,
+        bus: &app.bus,
+        peer: peer.as_deref(),
+        status: &status,
+    };
+    Json(json!({ "agents": gateway.cards(&base_url(&headers)) }))
+}
+
+async fn a2a_card(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    peer: Option<Extension<Peer>>,
+    headers: HeaderMap,
+) -> Response {
+    let status = || Value::Null;
+    let gateway = Gateway {
+        services: &app.services,
+        store: &app.store,
+        bus: &app.bus,
+        peer: peer.as_deref(),
+        status: &status,
+    };
+    match gateway.card(&name, &base_url(&headers)) {
+        Some(card) => Json(card).into_response(),
+        None => error(StatusCode::NOT_FOUND, "no such agent"),
+    }
+}
+
+async fn a2a(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    peer: Option<Extension<Peer>>,
+    body: Bytes,
+) -> Response {
+    let status = || Value::Null;
+    let gateway = Gateway {
+        services: &app.services,
+        store: &app.store,
+        bus: &app.bus,
+        peer: peer.as_deref(),
+        status: &status,
+    };
+    rpc_response(gateway.a2a(&name, &body).await)
 }
 
 async fn list_agents(State(app): State<App>) -> Json<Value> {
@@ -266,6 +385,88 @@ async fn stop_agent(State(app): State<App>, Path(name): Path<String>) -> Respons
     match app.agents.stop(&name).await {
         Ok(info) => Json(info).into_response(),
         Err(e) => e.into_response(),
+    }
+}
+
+impl IntoResponse for ServiceError {
+    fn into_response(self) -> Response {
+        match self {
+            ServiceError::NotFound => error(StatusCode::NOT_FOUND, "no such service"),
+            ServiceError::Invalid(m) => error(StatusCode::BAD_REQUEST, m),
+            ServiceError::Busy(m) => error(StatusCode::TOO_MANY_REQUESTS, m),
+            ServiceError::Failed(m) => error(StatusCode::INTERNAL_SERVER_ERROR, m),
+        }
+    }
+}
+
+/// Longest a request may wait for a task to finish.
+const MAX_TASK_WAIT_S: u64 = 300;
+
+async fn list_services(State(app): State<App>) -> Json<Value> {
+    Json(json!({ "services": app.services.list() }))
+}
+
+async fn install_service(State(app): State<App>, body: String) -> Response {
+    match app.services.install(&body) {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn remove_service(State(app): State<App>, Path(name): Path<String>) -> Response {
+    match app.services.remove(&name) {
+        Ok(()) => Json(json!({ "removed": name })).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewTask {
+    input: String,
+    #[serde(default)]
+    wait_s: u64,
+}
+
+async fn submit_task(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    peer: Option<Extension<Peer>>,
+    Json(body): Json<NewTask>,
+) -> Response {
+    let origin = Origin { via: "api", peer: peer.as_ref().map(|p| p.label.as_str()) };
+    let task = match app.services.submit(&name, &body.input, origin) {
+        Ok(task) => task,
+        Err(e) => return e.into_response(),
+    };
+    let wait = std::time::Duration::from_secs(body.wait_s.min(MAX_TASK_WAIT_S));
+    let task = app.services.wait(&task.id, wait).await.unwrap_or(task);
+    let status = if task.finished() { StatusCode::OK } else { StatusCode::ACCEPTED };
+    (status, Json(task)).into_response()
+}
+
+#[derive(Deserialize)]
+struct TaskQuery {
+    #[serde(default)]
+    wait_s: u64,
+}
+
+async fn get_task(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Query(query): Query<TaskQuery>,
+) -> Response {
+    let wait = std::time::Duration::from_secs(query.wait_s.min(MAX_TASK_WAIT_S));
+    match app.services.wait(&id, wait).await {
+        Some(task) => Json(task).into_response(),
+        None => error(StatusCode::NOT_FOUND, "no such task"),
+    }
+}
+
+async fn cancel_task(State(app): State<App>, Path(id): Path<String>) -> Response {
+    match app.services.cancel(&id) {
+        Some(task) => Json(task).into_response(),
+        None => error(StatusCode::NOT_FOUND, "no such task"),
     }
 }
 
@@ -566,6 +767,17 @@ mod tests {
             ("DELETE", "/v1/store/pins/notes/a.txt", Some("store.write")),
             ("GET", "/v1/store", Some("admin")),
             ("PUT", "/v1/store/limit", Some("admin")),
+            ("GET", "/v1/services", Some("agents.read")),
+            ("POST", "/v1/services/echo/tasks", Some("agents.run")),
+            ("POST", "/v1/services", Some("admin")),
+            ("DELETE", "/v1/services/echo", Some("admin")),
+            ("GET", "/v1/tasks/abc", Some("agents.run")),
+            ("DELETE", "/v1/tasks/abc", Some("agents.run")),
+            ("POST", "/mcp", None),
+            ("GET", "/a2a", Some("agents.run")),
+            ("GET", "/a2a/echo/.well-known/agent-card.json", Some("agents.run")),
+            ("POST", "/a2a/echo", Some("agents.run")),
+            ("POST", "/a2ab", Some("admin")),
             ("POST", "/v1/anything/new", Some("admin")),
         ];
         for (method, path, scope) in cases {

@@ -57,6 +57,15 @@ impl Agents {
         Err(AgentError::Failed("agents can only run on Linux".into()))
     }
 
+    pub async fn run_to_end(
+        self: &Arc<Self>,
+        manifest: Manifest,
+        _: std::time::Duration,
+    ) -> Result<crate::services::Finished, AgentError> {
+        self.run(manifest).await?;
+        Err(AgentError::NotFound)
+    }
+
     pub async fn stop(&self, _: &str) -> Result<AgentInfo, AgentError> {
         Err(AgentError::NotFound)
     }

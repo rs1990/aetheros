@@ -19,6 +19,11 @@ usage: aether <command>
   agent show <name>              one agent, as JSON
   agent logs <name> [bytes]      the agent's recent output
   agent stop <name>              stop an agent
+  service install <manifest.toml>  keep an agent on the machine that takes tasks, also
+                                 from other AI systems (MCP, A2A)
+  service ls                     list services
+  service ask <name> <task>      give a service a task and print its result
+  service rm <name>              remove a service
   events [--after SEQ] [--limit N]   events as JSON lines, oldest first
   model ls                       aliases, models and providers
   model use <alias> <model>...   point an alias at a model (extra models are fallbacks)
@@ -70,6 +75,39 @@ fn run(args: &[&str]) -> Result<String, String> {
             ))
         }
         ["agent", "ls"] => Ok(format_agents(&json_call("GET", "/v1/agents", None)?)),
+        ["service", "install", file] => {
+            let manifest = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+            let service = json_call("POST", "/v1/services", Some(&manifest))?;
+            Ok(format!("installed {}\n", text(&service["name"])))
+        }
+        ["service", "ls"] => {
+            let reply = json_call("GET", "/v1/services", None)?;
+            let services = reply["services"].as_array().cloned().unwrap_or_default();
+            let line =
+                |s: &Value| format!("{:<24} {}\n", text(&s["name"]), text(&s["description"]));
+            Ok(services.iter().map(line).collect())
+        }
+        ["service", "rm", name] => {
+            json_call("DELETE", &format!("/v1/services/{}", segment(name)?), None)?;
+            Ok(format!("removed {name}\n"))
+        }
+        ["service", "ask", name, words @ ..] if !words.is_empty() => {
+            let body = json!({ "input": words.join(" "), "wait_s": 300 }).to_string();
+            let path = format!("/v1/services/{}/tasks", segment(name)?);
+            let mut task = json_call("POST", &path, Some(body.as_bytes()))?;
+            loop {
+                match text(&task["state"]) {
+                    "completed" => return Ok(format!("{}\n", text(&task["output"]))),
+                    "failed" | "canceled" => {
+                        return Err(format!("{}: {}", text(&task["state"]), text(&task["output"])))
+                    }
+                    _ => {
+                        let path = format!("/v1/tasks/{}?wait_s=300", segment(text(&task["id"]))?);
+                        task = json_call("GET", &path, None)?;
+                    }
+                }
+            }
+        }
         ["agent", "show", name] => {
             let agent = json_call("GET", &format!("/v1/agents/{}", segment(name)?), None)?;
             Ok(format!("{agent}\n"))

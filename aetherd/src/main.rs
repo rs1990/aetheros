@@ -14,9 +14,11 @@
 mod api;
 mod auth;
 mod events;
+mod gateway;
 mod infer;
 mod manifest;
 mod proxy;
+mod services;
 mod store;
 
 #[cfg(target_os = "linux")]
@@ -155,9 +157,16 @@ async fn serve() -> Result<(), String> {
         )
         .map_err(|e| format!("agent supervisor: {e}"))?,
     );
+    let (services, skipped) =
+        services::Services::load(data_dir.join("services"), Arc::new(agents.clone()), bus.clone())
+            .map_err(|e| format!("services: {e}"))?;
+    for problem in skipped {
+        log("warn", &format!("service not loaded: {problem}"));
+    }
     let app = api::App {
         infer: app_infer.clone(),
         store,
+        services,
         agents: agents.clone(),
         bus: bus.clone(),
         auth,

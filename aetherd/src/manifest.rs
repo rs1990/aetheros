@@ -2,6 +2,7 @@
 //!
 //! ```toml
 //! name = "researcher"
+//! description = "Finds and summarises sources."   # optional; shown to other systems
 //! exec = ["/usr/bin/aether-agent"]
 //!
 //! [limits]
@@ -28,6 +29,9 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub name: String,
+    /// What the agent does, for those who may give it tasks.
+    #[serde(default)]
+    pub description: String,
     pub exec: Vec<String>,
     #[serde(default)]
     pub limits: Limits,
@@ -98,6 +102,9 @@ impl Manifest {
             return Err(
                 "name must be 1-32 characters of a-z, 0-9 or '-', starting with a letter".into()
             );
+        }
+        if self.description.len() > 1000 {
+            return Err("description must be at most 1000 bytes".into());
         }
         match self.exec.first() {
             None => return Err("exec must not be empty".into()),

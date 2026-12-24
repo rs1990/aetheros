@@ -27,6 +27,7 @@ use crate::infer::{Access, Inference};
 use crate::manifest::{Limits, Manifest};
 use crate::proxy;
 use crate::sandbox;
+use crate::services::{Finished, MAX_OUTPUT_BYTES};
 use crate::store::Store;
 
 /// Agents run as users from this id upward, one per agent name.
@@ -217,7 +218,7 @@ impl Agents {
 
         let spawn_ms = requested.elapsed().as_millis() as u64;
         let pid = child.id();
-        tokio::spawn(pump(output, LogSink::new(self.log_dir(&name))));
+        let output = tokio::spawn(pump(output, LogSink::new(self.log_dir(&name))));
         let services = Arc::new(proxy::Services {
             infer: self.infer.clone(),
             // Without allowed models the agent has no way to the router.
@@ -260,9 +261,54 @@ impl Agents {
         let agents = self.clone();
         tokio::spawn(async move {
             let status = child.wait().await;
-            agents.on_exit(&name, status.ok()).await;
+            agents.on_exit(&name, status.ok(), output).await;
         });
         Ok(info)
+    }
+
+    /// Run an agent until it exits, stopping it after `limit`. Returns how
+    /// it ended and what it wrote (at most the last `MAX_OUTPUT_BYTES`).
+    pub async fn run_to_end(
+        self: &Arc<Self>,
+        manifest: Manifest,
+        limit: Duration,
+    ) -> Result<Finished, AgentError> {
+        let name = manifest.name.clone();
+        let log = self.log_dir(&name).join("current");
+        let before = fs::metadata(&log).map_or(0, |m| m.len());
+        let mut events = self.bus.subscribe();
+        self.run(manifest).await?;
+        let deadline = Instant::now() + limit;
+        let mut timed_out = false;
+        let info = loop {
+            let info = self.get(&name).ok_or(AgentError::NotFound)?;
+            if info.state == "exited" {
+                break info;
+            }
+            if Instant::now() >= deadline {
+                timed_out = true;
+                self.stop(&name).await?;
+                continue;
+            }
+            // Woken by the agent's exit event; the timer covers a missed one.
+            let exited = async {
+                loop {
+                    match events.recv().await {
+                        Ok(e) if e.kind == "agent.exited" && e.agent.as_deref() == Some(&name) => {
+                            return
+                        }
+                        Ok(_) => {}
+                        Err(_) => return tokio::time::sleep(Duration::from_millis(20)).await,
+                    }
+                }
+            };
+            let _ = timeout(Duration::from_millis(500), exited).await;
+        };
+        Ok(Finished {
+            reason: if timed_out { "timeout" } else { info.reason.unwrap_or("failed") },
+            exit_code: info.exit_code,
+            output: output_since(&log, before),
+        })
     }
 
     /// Prepare directories and limits, start the launcher, and wait until
@@ -396,7 +442,12 @@ impl Agents {
         Ok((child, listener, uid, output))
     }
 
-    async fn on_exit(&self, name: &str, status: Option<std::process::ExitStatus>) {
+    async fn on_exit(
+        &self,
+        name: &str,
+        status: Option<std::process::ExitStatus>,
+        output: JoinHandle<()>,
+    ) {
         let owned = name.to_owned();
         let stats = tokio::task::spawn_blocking(move || {
             let stats = cgroup::stats(&owned);
@@ -406,6 +457,9 @@ impl Agents {
         })
         .await
         .unwrap_or_default();
+        // The agent counts as exited once its last output is in the log.
+        // Nothing holds the pipe open now; the limit is for the unforeseen.
+        let _ = timeout(Duration::from_secs(2), output).await;
         let _ = fs::remove_dir(self.run_dir.join(name));
 
         let code = status.and_then(|s| s.code());
@@ -488,6 +542,21 @@ impl Agents {
         Ok(crate::events::read_tail(&self.log_dir(name).join("current"), max_bytes)
             .unwrap_or_default())
     }
+}
+
+/// What was written to an agent's log after it was `before` bytes long.
+fn output_since(log: &Path, before: u64) -> Vec<u8> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = fs::File::open(log) else { return Vec::new() };
+    let len = file.metadata().map_or(0, |m| m.len());
+    // A shorter file is a new one: the log was rotated during the run.
+    let start = if len < before { 0 } else { before };
+    let start = start.max(len.saturating_sub(MAX_OUTPUT_BYTES as u64));
+    let mut output = Vec::new();
+    if file.seek(SeekFrom::Start(start)).is_ok() {
+        let _ = file.read_to_end(&mut output);
+    }
+    output
 }
 
 /// The agent's user id: stable per name, allocated on first use.
