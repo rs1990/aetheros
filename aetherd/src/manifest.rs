@@ -36,6 +36,8 @@ pub struct Manifest {
     #[serde(default)]
     pub models: Models,
     #[serde(default)]
+    pub store: StoreSpaces,
+    #[serde(default)]
     pub env: BTreeMap<String, String>,
 }
 
@@ -73,6 +75,15 @@ pub struct Models {
     pub token_budget: u64,
     /// Name the agent asks for -> alias or model it gets instead.
     pub map: BTreeMap<String, String>,
+}
+
+/// Namespaces of the semantic store the agent may use, through
+/// `http://aether/v1/store` in its sandbox. Writing does not imply reading.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct StoreSpaces {
+    pub read: Vec<String>,
+    pub write: Vec<String>,
 }
 
 impl Manifest {
@@ -124,6 +135,15 @@ impl Manifest {
         }
         if let Some(target) = m.map.values().find(|target| !m.allow.contains(target)) {
             return Err(format!("models.map: '{target}' is not in models.allow"));
+        }
+        let spaces = &self.store;
+        if spaces.read.len() > 32 || spaces.write.len() > 32 {
+            return Err("store: at most 32 namespaces".into());
+        }
+        if let Some(bad) =
+            spaces.read.iter().chain(&spaces.write).find(|ns| !crate::store::valid_namespace(ns))
+        {
+            return Err(format!("store: '{bad}' is not a namespace name"));
         }
         self.host_rules().map(|_| ())
     }
@@ -319,6 +339,24 @@ mod tests {
         assert_eq!(split_host_port("host:99999", 443), None);
         assert_eq!(split_host_port("", 443), None);
         assert_eq!(split_host_port("[::1]x", 443), None);
+    }
+
+    #[test]
+    fn store_section() {
+        let base = "name = \"a\"\nexec = [\"/bin/true\"]\n";
+        assert_eq!(Manifest::parse(base).unwrap().store, StoreSpaces::default());
+        let text =
+            format!("{base}[store]\nread = [\"notes\", \"shared-1\"]\nwrite = [\"notes\"]\n");
+        let spaces = Manifest::parse(&text).unwrap().store;
+        assert_eq!((spaces.read.len(), spaces.write.as_slice()), (2, &["notes".to_owned()][..]));
+        for bad in [
+            "[store]\nread = [\"Notes\"]",
+            "[store]\nwrite = [\"\"]",
+            "[store]\nwrite = [\"a/b\"]",
+            "[store]\nother = 1",
+        ] {
+            assert!(Manifest::parse(&format!("{base}{bad}\n")).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -17,6 +17,7 @@ mod events;
 mod infer;
 mod manifest;
 mod proxy;
+mod store;
 
 #[cfg(target_os = "linux")]
 mod agents;
@@ -120,10 +121,18 @@ async fn serve() -> Result<(), String> {
         },
     )?;
     let app_infer = Arc::new(infer);
+    let store_dir = data_dir.join("store");
+    std::fs::create_dir_all(&store_dir)
+        .and_then(|()| std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o700)))
+        .map_err(|e| format!("{}: {e}", store_dir.display()))?;
+    let store = store::Store::open(&store_dir.join("store.db"), app_infer.clone(), bus.clone())
+        .map_err(|e| format!("semantic store: {e}"))?;
+    store.start();
     let agents = Arc::new(
         agents::Agents::new(
             bus.clone(),
             app_infer.clone(),
+            store.clone(),
             data_dir.join("agents"),
             run_dir.join("sandbox"),
         )
@@ -131,6 +140,7 @@ async fn serve() -> Result<(), String> {
     );
     let app = api::App {
         infer: app_infer.clone(),
+        store,
         agents: agents.clone(),
         bus: bus.clone(),
         auth,

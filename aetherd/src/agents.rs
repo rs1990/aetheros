@@ -27,6 +27,7 @@ use crate::infer::{Access, Inference};
 use crate::manifest::{Limits, Manifest};
 use crate::proxy;
 use crate::sandbox;
+use crate::store::Store;
 
 /// Agents run as users from this id upward, one per agent name.
 const FIRST_UID: u32 = 100_000;
@@ -110,6 +111,7 @@ pub struct Agents {
     entries: Mutex<HashMap<String, Entry>>,
     bus: Arc<EventBus>,
     infer: Arc<Inference>,
+    store: Arc<Store>,
     /// Persistent per-agent directories.
     data_dir: PathBuf,
     /// Mount points for sandbox roots.
@@ -123,6 +125,7 @@ impl Agents {
     pub fn new(
         bus: Arc<EventBus>,
         infer: Arc<Inference>,
+        store: Arc<Store>,
         data_dir: PathBuf,
         run_dir: PathBuf,
     ) -> std::io::Result<Self> {
@@ -133,6 +136,7 @@ impl Agents {
             entries: Mutex::new(HashMap::new()),
             bus,
             infer,
+            store,
             data_dir,
             run_dir,
             launch: tokio::sync::Mutex::new(()),
@@ -214,11 +218,23 @@ impl Agents {
         let spawn_ms = requested.elapsed().as_millis() as u64;
         let pid = child.id();
         tokio::spawn(pump(output, LogSink::new(self.log_dir(&name))));
-        // Without allowed models the agent has no way to the router at all.
-        let models = (!access.allow.is_empty())
-            .then(|| Arc::new(proxy::ModelAccess { infer: self.infer.clone(), access }));
-        let proxy =
-            tokio::spawn(proxy::serve(listener, rules, self.bus.clone(), name.clone(), models));
+        let services = Arc::new(proxy::Services {
+            infer: self.infer.clone(),
+            // Without allowed models the agent has no way to the router.
+            models: (!access.allow.is_empty()).then_some(access),
+            store: self.store.clone(),
+            store_access: crate::store::Access {
+                read: manifest.store.read.clone(),
+                write: manifest.store.write.clone(),
+            },
+        });
+        let proxy = tokio::spawn(proxy::serve(
+            listener,
+            rules,
+            self.bus.clone(),
+            name.clone(),
+            Some(services),
+        ));
 
         let info = {
             let mut entries = self.entries();
@@ -237,6 +253,7 @@ impl Agents {
             json!({ "pid": pid, "uid": uid, "spawn_ms": spawn_ms, "limits": manifest.limits,
                     "exec": manifest.exec, "network_allow": manifest.network.allow,
                     "models_allow": manifest.models.allow,
+                    "store_read": manifest.store.read, "store_write": manifest.store.write,
                     "token_budget": manifest.models.token_budget }),
         );
 
@@ -291,6 +308,7 @@ impl Agents {
         // OpenAI-style names let existing clients work unchanged.
         let model_url = format!("http://{}/v1", proxy::MODEL_HOST);
         env.insert("AETHER_MODEL_URL".into(), model_url.clone());
+        env.insert("AETHER_STORE_URL".into(), format!("{model_url}/store"));
         env.entry("OPENAI_BASE_URL".into()).or_insert(model_url);
         env.entry("OPENAI_API_KEY".into()).or_insert_with(|| "not-needed".into());
         env.insert("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into());

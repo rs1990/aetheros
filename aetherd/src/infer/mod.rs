@@ -722,4 +722,4 @@ impl Drop for Metered {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

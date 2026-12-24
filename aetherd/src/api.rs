@@ -23,6 +23,7 @@
 //! Local socket only:
 //!   PUT    /v1/inference/config            body: registry (TOML)
 //!   PUT    /v1/inference/secrets/{name}    body: the provider key
+//!   *      /v1/store...          the semantic store; routes in `Store::handle`
 //!   GET    /v1/tokens
 //!   POST   /v1/tokens            body: {"label": "..."}
 //!   DELETE /v1/tokens/{label}
@@ -38,7 +39,7 @@ use axum::http::HeaderMap;
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{any, delete, get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -50,6 +51,7 @@ use crate::events::EventBus;
 use crate::infer::registry::Registry;
 use crate::infer::{Caller, Inference, MAX_REQUEST_BYTES};
 use crate::manifest::Manifest;
+use crate::store::{Store, MAX_ENTRY_BYTES};
 use aether_core::scheduler::TaskPriority;
 
 /// Most events returned by one `/v1/events` call.
@@ -62,6 +64,7 @@ pub struct App {
     pub agents: Arc<Agents>,
     pub bus: Arc<EventBus>,
     pub infer: Arc<Inference>,
+    pub store: Arc<Store>,
     pub auth: Arc<Auth>,
     pub started: Instant,
     pub tls_fingerprint: Arc<str>,
@@ -81,6 +84,8 @@ fn common_routes() -> Router<App> {
         .route("/v1/inference", get(inference_config))
         .route("/v1/inference/local", get(local_models))
         .route("/v1/inference/aliases/{alias}", put(set_alias))
+        .route("/v1/store", any(store))
+        .route("/v1/store/{*rest}", any(store).layer(DefaultBodyLimit::max(MAX_ENTRY_BYTES)))
 }
 
 /// Routes for the local Unix socket: everything, no token.
@@ -320,6 +325,25 @@ async fn chat(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Respon
         Ok(response) => response.into_response(),
         Err(e) => openai_error(e.status, e.message),
     }
+}
+
+/// Everything under `/v1/store`; see `Store::handle` for the routes.
+async fn store(
+    State(app): State<App>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let caller = match caller(&headers) {
+        Ok(caller) => caller,
+        Err(refusal) => return refusal,
+    };
+    let target = uri.path_and_query().map_or("", |pq| pq.as_str());
+    let target = target.strip_prefix("/v1/store").unwrap_or("");
+    let reply = app.store.handle(None, method.as_str(), target, &body, caller.priority).await;
+    let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, [(axum::http::header::CONTENT_TYPE, reply.content_type)], reply.body).into_response()
 }
 
 async fn embeddings(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {

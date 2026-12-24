@@ -29,6 +29,7 @@ impl Agents {
     pub fn new(
         _: Arc<EventBus>,
         _: Arc<crate::infer::Inference>,
+        _: Arc<crate::store::Store>,
         _: PathBuf,
         _: PathBuf,
     ) -> std::io::Result<Self> {

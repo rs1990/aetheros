@@ -14,12 +14,12 @@ pub(crate) struct Fake {
     name: &'static str,
     delay_ms: AtomicU64,
     /// Status to answer with instead of 200, if not 0.
-    fail_with: AtomicU64,
-    served: AtomicU64,
+    pub(crate) fail_with: AtomicU64,
+    pub(crate) served: AtomicU64,
     in_flight: AtomicU64,
     max_in_flight: AtomicU64,
     /// (model, authorization header, first message) of each request, in order of arrival.
-    seen: Mutex<Vec<(String, String, String)>>,
+    pub(crate) seen: Mutex<Vec<(String, String, String)>>,
 }
 
 async fn fake_chat(
@@ -70,16 +70,18 @@ async fn fake_chat(
         .unwrap()
 }
 
-/// A stand-in embedding: words hashed into 16 buckets, so texts sharing
+/// A stand-in embedding: words hashed into 256 buckets, so texts sharing
 /// words are close. `salt` makes different models disagree.
 pub(crate) fn fake_embedding(text: &str, salt: u64) -> Vec<f32> {
-    let mut v = vec![0f32; 16];
+    let mut v = vec![0f32; 256];
     for word in text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty())
     {
         let hash = word.bytes().fold(salt.wrapping_add(1469598103934665603), |h, b| {
             (h ^ u64::from(b)).wrapping_mul(1099511628211)
         });
-        v[(hash % 16) as usize] += 1.0;
+        // Mix, so that words differing in one letter land far apart.
+        let mixed = (hash ^ (hash >> 33)).wrapping_mul(0xff51afd7ed558ccd);
+        v[((mixed ^ (mixed >> 33)) % 256) as usize] += 1.0;
     }
     v
 }
@@ -99,6 +101,10 @@ async fn fake_embeddings(State(fake): State<Arc<Fake>>, body: Bytes) -> Response
     };
     let model = request["model"].as_str().unwrap().to_owned();
     fake.seen.lock().unwrap().push((model, String::new(), inputs.join("|")));
+    if inputs.iter().any(|text| text.contains("UNEMBEDDABLE")) {
+        let body = json!({ "error": { "message": "input is too large" } }).to_string();
+        return Response::builder().status(400).body(Body::from(body)).unwrap();
+    }
     let data: Vec<Value> = inputs
         .iter()
         .enumerate()
@@ -1075,14 +1081,24 @@ async fn through_proxy(rig: &Rig, models: Option<Arc<Access>>, request: String) 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let models = models
-        .map(|access| Arc::new(crate::proxy::ModelAccess { infer: rig.infer.clone(), access }));
+    let store =
+        crate::store::Store::open(&rig.dir.join("store.db"), rig.infer.clone(), rig.bus.clone())
+            .unwrap();
+    let services = Arc::new(crate::proxy::Services {
+        infer: rig.infer.clone(),
+        models,
+        store,
+        store_access: crate::store::Access {
+            read: vec!["notes".into()],
+            write: vec!["notes".into()],
+        },
+    });
     let proxy = tokio::spawn(crate::proxy::serve(
         listener,
         Vec::new(),
         rig.bus.clone(),
         "worker".into(),
-        models,
+        Some(services),
     ));
     let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
     client.write_all(request.as_bytes()).await.unwrap();
@@ -1152,6 +1168,29 @@ async fn agent_proxy_serves_the_model_endpoint() {
     let reply = through_proxy(&rig, Some(allowed), elsewhere).await;
     assert!(reply.starts_with("HTTP/1.1 404"), "{reply}");
     assert_eq!(a.served.load(Ordering::SeqCst), 2);
+
+    // The store is reached the same way, under the agent's namespaces,
+    // with or without model access.
+    let put = "PUT http://aether/v1/store/entries/notes/a.txt HTTP/1.1\r\nHost: aether\r\n\
+               Content-Length: 5\r\n\r\nhello";
+    let reply = through_proxy(&rig, None, put.to_owned()).await;
+    assert!(reply.starts_with("HTTP/1.1 200 OK\r\n") && reply.contains("\"bytes\":5"), "{reply}");
+    let get = "GET http://aether/v1/store/entries/notes/a.txt HTTP/1.1\r\nHost: aether\r\n\r\n";
+    let reply = through_proxy(&rig, None, get.to_owned()).await;
+    assert!(reply.contains("Content-Length: 5\r\n") && reply.ends_with("\r\n\r\nhello"), "{reply}");
+    let reply = through_proxy(&rig, None, get.replace("notes", "secret")).await;
+    assert!(
+        reply.starts_with("HTTP/1.1 403 Forbidden") && reply.contains("may not read"),
+        "{reply}"
+    );
+    let reply = through_proxy(&rig, None, put.replace("Content-Length: 5\r\n", "")).await;
+    assert!(reply.starts_with("HTTP/1.1 411"), "{reply}");
+    let status = "GET http://aether/v1/store HTTP/1.1\r\nHost: aether\r\n\r\n";
+    let reply = through_proxy(&rig, None, status.to_owned()).await;
+    assert!(reply.starts_with("HTTP/1.1 403"), "the store's status is the operator's: {reply}");
+    let near = "GET http://aether/v1/storefront HTTP/1.1\r\nHost: aether\r\n\r\n";
+    let reply = through_proxy(&rig, Some(access(&["default"], &[], 0)), near.to_owned()).await;
+    assert!(reply.starts_with("HTTP/1.1 404"), "{reply}");
 }
 
 #[tokio::test]

@@ -10,8 +10,9 @@
 //! Supports `CONNECT host:port` (for TLS) and plain absolute-URI requests.
 //!
 //! One destination never leaves the machine: `http://aether/v1/...` is the
-//! model endpoint, answered here by the inference router under the agent's
-//! own model permissions and token budget.
+//! machine itself. Model requests are answered here by the inference router
+//! under the agent's own model permissions and token budget, and requests
+//! under `/v1/store` by the semantic store under its namespace permissions.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,14 +29,18 @@ use tokio::time::timeout;
 use crate::events::EventBus;
 use crate::infer::{Access, Caller, Inference, MAX_REQUEST_BYTES};
 use crate::manifest::{allows, split_host_port, HostRule};
+use crate::store::{Store, MAX_ENTRY_BYTES};
 
 /// Host name of the machine's own model endpoint, as agents see it.
 pub const MODEL_HOST: &str = "aether";
 
-/// An agent's way to the inference router.
-pub struct ModelAccess {
+/// The machine's own services as one agent may use them.
+pub struct Services {
     pub infer: Arc<Inference>,
-    pub access: Arc<Access>,
+    /// Model permissions; `None` when the manifest allows no model.
+    pub models: Option<Arc<Access>>,
+    pub store: Arc<Store>,
+    pub store_access: crate::store::Access,
 }
 
 /// Port the proxy listens on inside every agent's namespace.
@@ -106,7 +111,7 @@ pub async fn serve(
     rules: Vec<HostRule>,
     bus: Arc<EventBus>,
     agent: String,
-    models: Option<Arc<ModelAccess>>,
+    services: Option<Arc<Services>>,
 ) {
     let rules = Arc::new(rules);
     let agent = Arc::new(agent);
@@ -121,10 +126,10 @@ pub async fn serve(
             continue; // over the per-agent connection limit: drop it
         };
         let (rules, bus, agent) = (rules.clone(), bus.clone(), agent.clone());
-        let models = models.clone();
+        let services = services.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            let _ = handle(client, &rules, &bus, &agent, models.as_deref()).await;
+            let _ = handle(client, &rules, &bus, &agent, services.as_deref()).await;
         });
     }
 }
@@ -134,7 +139,7 @@ async fn handle(
     rules: &[HostRule],
     bus: &EventBus,
     agent: &str,
-    models: Option<&ModelAccess>,
+    services: Option<&Services>,
 ) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(1024);
     let head_end = loop {
@@ -154,7 +159,7 @@ async fn handle(
         Err(why) => return respond(&mut client, "400 Bad Request", why).await,
     };
     if !target.tunnel && target.host == MODEL_HOST && target.port == 80 {
-        return serve_model(client, &target.head, &buf[head_end..], models, agent).await;
+        return serve_local(client, &target.head, &buf[head_end..], services, agent).await;
     }
     let dest = json!({ "host": target.host, "port": target.port });
     if !allows(rules, &target.host, target.port) {
@@ -181,13 +186,13 @@ async fn handle(
     Ok(())
 }
 
-/// Answer a request to the model endpoint. `head` is the rewritten request
-/// head; `already` is what was read of the body along with it.
-async fn serve_model(
+/// Answer a request to the machine's own services. `head` is the
+/// rewritten request head; `already` is what was read of the body with it.
+async fn serve_local(
     mut client: TcpStream,
     head: &[u8],
     already: &[u8],
-    models: Option<&ModelAccess>,
+    services: Option<&Services>,
     agent: &str,
 ) -> std::io::Result<()> {
     let text = std::str::from_utf8(head).unwrap_or_default();
@@ -201,53 +206,74 @@ async fn serve_model(
             .find(|(n, _)| n.trim().eq_ignore_ascii_case(name))
             .map(|(_, value)| value.trim())
     };
-    let Some(models) = models else {
+    let Some(services) = services else {
+        return respond_json(&mut client, "403 Forbidden", "not available to this agent").await;
+    };
+    let store_target = path
+        .strip_prefix("/v1/store")
+        .filter(|rest| rest.is_empty() || rest.starts_with('/') || rest.starts_with('?'));
+
+    // The body, by its declared length.
+    let declared = header("content-length").and_then(|v| v.parse::<usize>().ok());
+    let length = match declared.filter(|_| header("transfer-encoding").is_none()) {
+        Some(length) => length,
+        None if !matches!(method, "POST" | "PUT") => 0,
+        None => {
+            return respond_json(&mut client, "411 Length Required", "send a Content-Length").await
+        }
+    };
+    let most = if store_target.is_some() { MAX_ENTRY_BYTES } else { MAX_REQUEST_BYTES };
+    if length > most {
+        return respond_json(&mut client, "413 Payload Too Large", "request is too large").await;
+    }
+    let mut body = already[..already.len().min(length)].to_vec();
+    while body.len() < length {
+        match timeout(IO_TIMEOUT, client.read_buf(&mut body)).await {
+            Ok(Ok(n)) if n > 0 => {}
+            _ => return Ok(()), // closed or stalled mid-request
+        }
+    }
+    body.truncate(length);
+    // Agents cannot claim interactive priority; they can step back.
+    let priority = match header("x-aether-priority") {
+        Some("background") => TaskPriority::Background,
+        _ => TaskPriority::NpuInfer,
+    };
+
+    if let Some(target) = store_target {
+        let caller = Some((agent, &services.store_access));
+        let reply = services.store.handle(caller, method, target, &body, priority).await;
+        let status = axum::http::StatusCode::from_u16(reply.status).unwrap_or_default();
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            reply.content_type,
+            reply.body.len()
+        );
+        client.write_all(head.as_bytes()).await?;
+        return client.write_all(&reply.body).await;
+    }
+
+    let Some(access) = &services.models else {
         let why = "this agent has no model access (set [models] allow in its manifest)";
         return respond_json(&mut client, "403 Forbidden", why).await;
     };
     match (method, path) {
         ("GET", "/v1/models") => {
-            let data: Vec<Value> = models
-                .access
+            let data: Vec<Value> = access
                 .allow
                 .iter()
-                .chain(models.access.map.keys())
+                .chain(access.map.keys())
                 .map(|id| json!({ "id": id, "object": "model", "owned_by": "aether" }))
                 .collect();
             let body = json!({ "object": "list", "data": data }).to_string();
             write_json(&mut client, "200 OK", &body).await
         }
         ("POST", "/v1/chat/completions" | "/v1/embeddings") => {
-            let length = header("content-length").and_then(|v| v.parse::<usize>().ok());
-            let Some(length) = length.filter(|_| header("transfer-encoding").is_none()) else {
-                return respond_json(&mut client, "411 Length Required", "send a Content-Length")
-                    .await;
-            };
-            if length > MAX_REQUEST_BYTES {
-                return respond_json(&mut client, "413 Payload Too Large", "request is too large")
-                    .await;
-            }
-            let mut body = already[..already.len().min(length)].to_vec();
-            while body.len() < length {
-                match timeout(IO_TIMEOUT, client.read_buf(&mut body)).await {
-                    Ok(Ok(n)) if n > 0 => {}
-                    _ => return Ok(()), // closed or stalled mid-request
-                }
-            }
-            body.truncate(length);
-            // Agents cannot claim interactive priority; they can step back.
-            let priority = match header("x-aether-priority") {
-                Some("background") => TaskPriority::Background,
-                _ => TaskPriority::NpuInfer,
-            };
-            let caller = Caller {
-                agent: Some(agent.to_owned()),
-                priority,
-                access: Some(models.access.clone()),
-            };
+            let caller =
+                Caller { agent: Some(agent.to_owned()), priority, access: Some(access.clone()) };
             let served = match path {
-                "/v1/embeddings" => models.infer.embeddings(caller, Bytes::from(body)).await,
-                _ => models.infer.chat(caller, Bytes::from(body)).await,
+                "/v1/embeddings" => services.infer.embeddings(caller, Bytes::from(body)).await,
+                _ => services.infer.chat(caller, Bytes::from(body)).await,
             };
             match served {
                 Ok(response) => {
@@ -280,7 +306,7 @@ async fn serve_model(
                 }
             }
         }
-        _ => respond_json(&mut client, "404 Not Found", "no such model endpoint").await,
+        _ => respond_json(&mut client, "404 Not Found", "no such endpoint").await,
     }
 }
 
