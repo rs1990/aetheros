@@ -102,6 +102,10 @@ pub struct Model {
     /// USD per million output tokens.
     #[serde(default)]
     pub output_cost: f64,
+    /// A model that produces embeddings instead of chat replies. A model
+    /// server on this machine is started in embedding mode for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub embedding: bool,
 }
 
 /// One model an alias resolved to, with everything needed to call it.

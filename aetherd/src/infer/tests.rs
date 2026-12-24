@@ -10,7 +10,7 @@ use super::*;
 
 /// A fake OpenAI-compatible provider.
 #[derive(Default)]
-struct Fake {
+pub(crate) struct Fake {
     name: &'static str,
     delay_ms: AtomicU64,
     /// Status to answer with instead of 200, if not 0.
@@ -70,6 +70,47 @@ async fn fake_chat(
         .unwrap()
 }
 
+/// A stand-in embedding: words hashed into 16 buckets, so texts sharing
+/// words are close. `salt` makes different models disagree.
+pub(crate) fn fake_embedding(text: &str, salt: u64) -> Vec<f32> {
+    let mut v = vec![0f32; 16];
+    for word in text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty())
+    {
+        let hash = word.bytes().fold(salt.wrapping_add(1469598103934665603), |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(1099511628211)
+        });
+        v[(hash % 16) as usize] += 1.0;
+    }
+    v
+}
+
+async fn fake_embeddings(State(fake): State<Arc<Fake>>, body: Bytes) -> Response<Body> {
+    let request: Value = serde_json::from_slice(&body).unwrap();
+    fake.served.fetch_add(1, Ordering::SeqCst);
+    let status = fake.fail_with.load(Ordering::SeqCst) as u16;
+    if status != 0 {
+        let body = json!({ "error": { "message": "provider says no" } }).to_string();
+        return Response::builder().status(status).body(Body::from(body)).unwrap();
+    }
+    let salt = fake.name.len() as u64;
+    let inputs: Vec<&str> = match &request["input"] {
+        Value::String(one) => vec![one.as_str()],
+        many => many.as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect(),
+    };
+    let model = request["model"].as_str().unwrap().to_owned();
+    fake.seen.lock().unwrap().push((model, String::new(), inputs.join("|")));
+    let data: Vec<Value> = inputs
+        .iter()
+        .enumerate()
+        .map(|(i, text)| json!({ "index": i, "embedding": fake_embedding(text, salt) }))
+        .collect();
+    let body = json!({ "data": data, "usage": { "prompt_tokens": 3 * inputs.len(), "total_tokens": 3 * inputs.len() } });
+    Response::builder()
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
 /// A body that delivers its parts one at a time with a pause between them.
 fn async_stream(parts: Vec<String>) -> Body {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
@@ -98,19 +139,22 @@ impl HttpBody for ChannelBody {
     }
 }
 
-async fn start_fake(name: &'static str) -> (Arc<Fake>, String) {
+pub(crate) async fn start_fake(name: &'static str) -> (Arc<Fake>, String) {
     let fake = Arc::new(Fake { name, ..Fake::default() });
-    let app = Router::new().route("/v1/chat/completions", post(fake_chat)).with_state(fake.clone());
+    let app = Router::new()
+        .route("/v1/chat/completions", post(fake_chat))
+        .route("/v1/embeddings", post(fake_embeddings))
+        .with_state(fake.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (fake, url)
 }
 
-struct Rig {
-    infer: Arc<Inference>,
-    bus: Arc<EventBus>,
-    dir: PathBuf,
+pub(crate) struct Rig {
+    pub(crate) infer: Arc<Inference>,
+    pub(crate) bus: Arc<EventBus>,
+    pub(crate) dir: PathBuf,
 }
 
 impl Drop for Rig {
@@ -127,7 +171,7 @@ fn local_config(dir: &std::path::Path) -> local::Config {
     }
 }
 
-fn rig(test: &str, config: &str) -> Rig {
+pub(crate) fn rig(test: &str, config: &str) -> Rig {
     let dir = std::env::temp_dir().join(format!("aether-infer-{test}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -476,13 +520,13 @@ async fn provider_keys_are_stored_privately_and_sent_as_bearer_tokens() {
 fn token_counts_are_read_from_the_end_of_a_response() {
     let plain =
         br#"{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":22,"total_tokens":33}}"#;
-    assert_eq!(usage(plain), Some((11, 22)));
+    assert_eq!(usage(plain, false), Some((11, 22)));
     let sse = b"data: {\"choices\":[{}],\"usage\":null}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\ndata: {\"choices\":[],\"usage\":null}\n\ndata: [DONE]\n\n";
-    assert_eq!(usage(sse), Some((3, 4)), "last usage object wins over later nulls");
-    assert_eq!(usage(b"{\"choices\":[]}"), None);
-    assert_eq!(usage(b""), None);
-    assert_eq!(usage(b"\"usage\":{\"prompt_tokens\":1}"), None, "incomplete counts");
-    assert_eq!(usage(b"\"usage\":{\"prompt_tokens\":1,\"compl"), None, "cut off");
+    assert_eq!(usage(sse, false), Some((3, 4)), "last usage object wins over later nulls");
+    assert_eq!(usage(b"{\"choices\":[]}", false), None);
+    assert_eq!(usage(b"", false), None);
+    assert_eq!(usage(b"\"usage\":{\"prompt_tokens\":1}", false), None, "incomplete counts");
+    assert_eq!(usage(b"\"usage\":{\"prompt_tokens\":1,\"compl", false), None, "cut off");
 }
 
 #[test]
@@ -1108,4 +1152,78 @@ async fn agent_proxy_serves_the_model_endpoint() {
     let reply = through_proxy(&rig, Some(allowed), elsewhere).await;
     assert!(reply.starts_with("HTTP/1.1 404"), "{reply}");
     assert_eq!(a.served.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn embeddings_are_routed_metered_and_refused_where_they_cannot_work() {
+    let (a, url_a) = start_fake("a").await;
+    let (_claude, url_c) = start_fake_anthropic().await;
+    let config = format!(
+        r#"
+[providers.pa]
+kind = "openai"
+base_url = "{url_a}"
+[providers.pc]
+kind = "anthropic"
+base_url = "{url_c}"
+[providers.here]
+kind = "local"
+[models.ma]
+provider = "pa"
+name = "embedder-1"
+[models.mc]
+provider = "pc"
+name = "claude-x"
+[models.chatty]
+provider = "here"
+name = "chat.gguf"
+[aliases]
+embed = ["mc", "chatty", "ma"]
+"#
+    );
+    let rig = rig("embeddings", &config);
+
+    // The alias `embed` is the default; providers that cannot embed are
+    // passed over.
+    let caller = Caller { agent: None, priority: TaskPriority::NpuInfer, access: None };
+    let body = json!({ "input": ["red apple", "green pear"] }).to_string();
+    let response = rig.infer.embeddings(caller, body.into()).await.ok().unwrap();
+    assert_eq!(response.status(), 200);
+    let reply = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    let reply: Value = serde_json::from_slice(&reply).unwrap();
+    assert_eq!(reply["data"].as_array().unwrap().len(), 2);
+    assert_eq!(a.seen.lock().unwrap()[0].0, "embedder-1");
+
+    let events = rig.bus.since(0, 100);
+    let done = events.iter().find(|e| e.kind == "inference.completed").unwrap();
+    assert_eq!(done.data["endpoint"], "embeddings");
+    assert_eq!(
+        (done.data["input_tokens"].as_u64(), done.data["output_tokens"].as_u64()),
+        (Some(6), Some(0))
+    );
+    let failed: Vec<&str> = events
+        .iter()
+        .filter(|e| e.kind == "inference.failed")
+        .map(|e| e.data["error"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        failed,
+        [
+            "this provider has no embeddings",
+            "not declared as an embedding model (embedding = true)"
+        ]
+    );
+
+    // The helper returns vectors in input order, from one model only.
+    let vectors = rig
+        .infer
+        .embed("ma", &["red apple", "green pear"], TaskPriority::Background)
+        .await
+        .unwrap();
+    assert_eq!(vectors, [fake_embedding("red apple", 1), fake_embedding("green pear", 1)]);
+    let error = rig.infer.embed("mc", &["x"], TaskPriority::Background).await.unwrap_err();
+    assert!(error.contains("no embeddings"), "{error}");
+    a.fail_with.store(400, Ordering::SeqCst);
+    let error = rig.infer.embed("ma", &["x"], TaskPriority::Background).await.unwrap_err();
+    assert!(error.contains("400") && error.contains("provider says no"), "{error}");
 }

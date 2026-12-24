@@ -194,6 +194,7 @@ impl Local {
             .args(["--parallel", &parallel.to_string()])
             // Use the model's own chat template, which tool calls need.
             .arg("--jinja")
+            .args(target.model.embedding.then_some("--embeddings"))
             .env_clear()
             .stdin(Stdio::null())
             .stdout(log)

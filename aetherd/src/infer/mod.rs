@@ -62,6 +62,22 @@ impl InferError {
     }
 }
 
+/// Which kind of request is being served.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Endpoint {
+    Chat,
+    Embeddings,
+}
+
+impl Endpoint {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Embeddings => "embeddings",
+        }
+    }
+}
+
 /// Who is asking, for accounting and ordering.
 pub struct Caller {
     pub agent: Option<String>,
@@ -205,13 +221,69 @@ impl Inference {
         caller: Caller,
         body: Bytes,
     ) -> Result<Response<Body>, InferError> {
+        self.serve(Endpoint::Chat, caller, body).await
+    }
+
+    /// Serve one embeddings request (OpenAI format; `model` defaults to
+    /// the alias `embed`).
+    pub async fn embeddings(
+        self: &Arc<Self>,
+        caller: Caller,
+        body: Bytes,
+    ) -> Result<Response<Body>, InferError> {
+        self.serve(Endpoint::Embeddings, caller, body).await
+    }
+
+    /// Embed `inputs` with one model (no fallback: vectors from different
+    /// models cannot be compared). One vector per input, in order.
+    pub async fn embed(
+        self: &Arc<Self>,
+        model: &str,
+        inputs: &[&str],
+        priority: TaskPriority,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        let body = json!({ "model": model, "input": inputs }).to_string();
+        let caller = Caller { agent: None, priority, access: None };
+        let response = self.embeddings(caller, body.into()).await.map_err(|e| e.message)?;
+        let status = response.status();
+        let reply = axum::body::to_bytes(response.into_body(), MAX_TRANSLATED_BYTES)
+            .await
+            .map_err(|e| format!("embedding reply: {e}"))?;
+        let reply: Value =
+            serde_json::from_slice(&reply).map_err(|_| format!("embedding reply ({status})"))?;
+        if !status.is_success() {
+            let why = reply["error"]["message"].as_str().unwrap_or("no details");
+            return Err(format!("model '{model}' answered {status}: {why}"));
+        }
+        let mut vectors = vec![Vec::new(); inputs.len()];
+        for item in reply["data"].as_array().map(Vec::as_slice).unwrap_or_default() {
+            let slot = item["index"].as_u64().and_then(|i| vectors.get_mut(i as usize));
+            let values = item["embedding"].as_array();
+            if let (Some(slot), Some(values)) = (slot, values) {
+                *slot = values.iter().map(|v| v.as_f64().unwrap_or(0.0) as f32).collect();
+            }
+        }
+        let dim = vectors.first().map_or(0, Vec::len);
+        if dim == 0 || vectors.iter().any(|v| v.len() != dim) {
+            return Err(format!("model '{model}' returned no usable embeddings"));
+        }
+        Ok(vectors)
+    }
+
+    async fn serve(
+        self: &Arc<Self>,
+        endpoint: Endpoint,
+        caller: Caller,
+        body: Bytes,
+    ) -> Result<Response<Body>, InferError> {
         let mut request: Value = serde_json::from_slice(&body)
             .map_err(|e| InferError::new(StatusCode::BAD_REQUEST, format!("request body: {e}")))?;
         if !request.is_object() {
             return Err(InferError::new(StatusCode::BAD_REQUEST, "request body must be an object"));
         }
-        let mut asked = request["model"].as_str().unwrap_or("default").to_owned();
-        let stream = request["stream"].as_bool().unwrap_or(false);
+        let fallback = if endpoint == Endpoint::Chat { "default" } else { "embed" };
+        let mut asked = request["model"].as_str().unwrap_or(fallback).to_owned();
+        let stream = endpoint == Endpoint::Chat && request["stream"].as_bool().unwrap_or(false);
         if let Some(access) = &caller.access {
             if let Some(instead) = access.map.get(&asked) {
                 asked = instead.clone();
@@ -255,6 +327,7 @@ impl Inference {
                 agent: caller.agent.clone(),
                 asked: asked.clone(),
                 target: target.clone(),
+                endpoint,
                 node: self.node.clone(),
                 access: caller.access.clone(),
                 stream,
@@ -267,6 +340,27 @@ impl Inference {
                 done: false,
             };
             request["model"] = Value::String(target.model.name.clone());
+            // A model server on this machine serves either chat or
+            // embeddings, as its model is declared.
+            let embeds = endpoint == Endpoint::Embeddings;
+            let unfit = match target.provider.kind {
+                Kind::Anthropic if embeds => Some("this provider has no embeddings"),
+                Kind::Local if embeds && !target.model.embedding => {
+                    Some("not declared as an embedding model (embedding = true)")
+                }
+                Kind::Local if !embeds && target.model.embedding => {
+                    Some("an embedding model cannot chat")
+                }
+                _ => None,
+            };
+            if let Some(reason) = unfit {
+                meter.fail(reason);
+                last_error = InferError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!("model '{}': {reason}", target.model_id),
+                );
+                continue;
+            }
             // A local model is loaded first if it is not already.
             let lease = match target.provider.kind {
                 Kind::Local => match self.local.ensure(&target).await {
@@ -301,7 +395,7 @@ impl Inference {
                     continue;
                 }
             };
-            match self.send(&target, base_url, &outgoing).await {
+            match self.send(&target, endpoint, base_url, &outgoing).await {
                 Ok(response) if !retryable(response.status()) => {
                     return Ok(metered(response, meter, permit, lease));
                 }
@@ -328,11 +422,15 @@ impl Inference {
     async fn send(
         &self,
         target: &Target,
+        endpoint: Endpoint,
         base_url: &str,
         request: &Value,
     ) -> Result<Response<hyper::body::Incoming>, String> {
         let body = serde_json::to_vec(request).map_err(|e| format!("encode request: {e}"))?;
         let (path, key_header, key_prefix) = match target.provider.kind {
+            Kind::Openai | Kind::Local if endpoint == Endpoint::Embeddings => {
+                ("embeddings", header::AUTHORIZATION, "Bearer ")
+            }
             Kind::Openai | Kind::Local => ("chat/completions", header::AUTHORIZATION, "Bearer "),
             Kind::Anthropic => ("messages", header::HeaderName::from_static("x-api-key"), ""),
         };
@@ -397,6 +495,7 @@ struct Meter {
     agent: Option<String>,
     asked: String,
     target: Target,
+    endpoint: Endpoint,
     node: String,
     access: Option<Arc<Access>>,
     stream: bool,
@@ -415,6 +514,7 @@ impl Meter {
             "alias": self.asked,
             "model": self.target.model_id,
             "provider": self.target.provider_id,
+            "endpoint": self.endpoint.name(),
             "node": self.node,
             "stream": self.stream,
             "priority": format!("{:?}", self.priority).to_lowercase(),
@@ -450,7 +550,7 @@ impl Meter {
         if let Some(first) = self.first_byte {
             data["first_byte_ms"] = json!(first.duration_since(self.admitted).as_millis() as u64);
         }
-        if let Some((input, output)) = usage(&self.tail) {
+        if let Some((input, output)) = usage(&self.tail, self.endpoint == Endpoint::Embeddings) {
             if let Some(access) = &self.access {
                 access.spent.fetch_add(input + output, std::sync::atomic::Ordering::Relaxed);
             }
@@ -480,7 +580,7 @@ impl Meter {
 
 /// Input and output token counts from the last `"usage"` object in a
 /// response (a JSON document or a server-sent event stream).
-fn usage(tail: &[u8]) -> Option<(u64, u64)> {
+fn usage(tail: &[u8], embeddings: bool) -> Option<(u64, u64)> {
     const KEY: &[u8] = b"\"usage\":";
     let mut end = tail.len();
     // Later chunks of a stream may carry `"usage":null`; search backwards
@@ -489,7 +589,9 @@ fn usage(tail: &[u8]) -> Option<(u64, u64)> {
         let mut values = serde_json::Deserializer::from_slice(&tail[at + KEY.len()..]).into_iter();
         if let Some(Ok(Value::Object(usage))) = values.next() {
             let count = |key: &str| usage.get(key).and_then(Value::as_u64);
-            return Some((count("prompt_tokens")?, count("completion_tokens")?));
+            // Embedding replies have no output tokens.
+            let output = count("completion_tokens").or(embeddings.then_some(0));
+            return Some((count("prompt_tokens")?, output?));
         }
         end = at;
     }

@@ -15,6 +15,7 @@
 //!   POST   /v1/chat/completions  `model` is an alias or a model name;
 //!                                header `x-aether-priority`:
 //!                                interactive | normal (default) | background
+//!   POST   /v1/embeddings        OpenAI format; `model` defaults to the alias `embed`
 //!   GET    /v1/models            aliases and models, in OpenAI list form
 //!   GET    /v1/inference         providers, models and aliases
 //!   PUT    /v1/inference/aliases/{alias}   body: {"models": ["...", ...]}
@@ -75,6 +76,7 @@ fn common_routes() -> Router<App> {
         .route("/v1/events", get(events))
         .route("/v1/events/stream", get(event_stream))
         .route("/v1/chat/completions", post(chat).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)))
+        .route("/v1/embeddings", post(embeddings).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)))
         .route("/v1/models", get(list_models))
         .route("/v1/inference", get(inference_config))
         .route("/v1/inference/local", get(local_models))
@@ -293,19 +295,39 @@ fn openai_error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": { "message": message.into(), "type": kind } }))).into_response()
 }
 
-async fn chat(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+/// The caller for a request to a model, from its priority header.
+fn caller(headers: &HeaderMap) -> Result<Caller, Response> {
     let priority = match headers.get("x-aether-priority").map(|v| v.as_bytes()) {
         None | Some(b"normal") => TaskPriority::NpuInfer,
         Some(b"interactive") => TaskPriority::RealTime,
         Some(b"background") => TaskPriority::Background,
         Some(_) => {
-            return openai_error(
+            return Err(openai_error(
                 StatusCode::BAD_REQUEST,
                 "x-aether-priority must be interactive, normal or background",
-            )
+            ))
         }
     };
-    match app.infer.chat(Caller { agent: None, priority, access: None }, body).await {
+    Ok(Caller { agent: None, priority, access: None })
+}
+
+async fn chat(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    let caller = match caller(&headers) {
+        Ok(caller) => caller,
+        Err(refusal) => return refusal,
+    };
+    match app.infer.chat(caller, body).await {
+        Ok(response) => response.into_response(),
+        Err(e) => openai_error(e.status, e.message),
+    }
+}
+
+async fn embeddings(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    let caller = match caller(&headers) {
+        Ok(caller) => caller,
+        Err(refusal) => return refusal,
+    };
+    match app.infer.embeddings(caller, body).await {
         Ok(response) => response.into_response(),
         Err(e) => openai_error(e.status, e.message),
     }

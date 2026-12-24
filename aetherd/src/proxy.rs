@@ -217,7 +217,7 @@ async fn serve_model(
             let body = json!({ "object": "list", "data": data }).to_string();
             write_json(&mut client, "200 OK", &body).await
         }
-        ("POST", "/v1/chat/completions") => {
+        ("POST", "/v1/chat/completions" | "/v1/embeddings") => {
             let length = header("content-length").and_then(|v| v.parse::<usize>().ok());
             let Some(length) = length.filter(|_| header("transfer-encoding").is_none()) else {
                 return respond_json(&mut client, "411 Length Required", "send a Content-Length")
@@ -245,7 +245,11 @@ async fn serve_model(
                 priority,
                 access: Some(models.access.clone()),
             };
-            match models.infer.chat(caller, Bytes::from(body)).await {
+            let served = match path {
+                "/v1/embeddings" => models.infer.embeddings(caller, Bytes::from(body)).await,
+                _ => models.infer.chat(caller, Bytes::from(body)).await,
+            };
+            match served {
                 Ok(response) => {
                     let kind = response
                         .headers()
