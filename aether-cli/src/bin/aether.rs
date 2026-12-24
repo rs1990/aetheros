@@ -52,6 +52,10 @@ usage: aether <command>
                                  commas: admin (default), models, store.read, store.write,
                                  agents.read, agents.run. Requests per minute: 0 = no limit
   token ls                       list tokens with their scopes and limits
+  pair [label] [scopes] [--host <address[:port]>]
+                                 pair a phone or browser: shows a one-time
+                                 link as a QR code; the device gets its own
+                                 token (default scope: admin)
   token revoke <label>           revoke a token";
 
 fn main() -> ExitCode {
@@ -334,12 +338,103 @@ fn run(args: &[&str]) -> Result<String, String> {
             };
             Ok(tokens.iter().map(line).collect())
         }
+        ["pair", options @ ..] => pair(options),
         ["token", "revoke", label] => {
             json_call("DELETE", &format!("/v1/tokens/{}", segment(label)?), None)?;
             Ok(format!("revoked {label}\n"))
         }
         _ => Err(USAGE.into()),
     }
+}
+
+/// Start a pairing and show its link, as text and as a QR code.
+fn pair(options: &[&str]) -> Result<String, String> {
+    let (mut words, mut host) = (Vec::new(), None);
+    let mut rest = options.iter();
+    while let Some(option) = rest.next() {
+        match *option {
+            "--host" => host = Some(*rest.next().ok_or(USAGE)?),
+            word if word.starts_with('-') => return Err(USAGE.into()),
+            word => words.push(word),
+        }
+    }
+    let mut body = json!({});
+    match words[..] {
+        [] => {}
+        [label] => body["label"] = label.into(),
+        [label, scopes] => {
+            body["label"] = label.into();
+            body["scopes"] = scopes.split(',').collect();
+        }
+        _ => return Err(USAGE.into()),
+    }
+    let reply = json_call("POST", "/v1/pair/start", Some(body.to_string().as_bytes()))?;
+    let port = reply["port"].as_u64().unwrap_or(8443);
+    let hosts = match host {
+        Some(host) if host.contains(':') && !host.contains('[') => vec![host.to_owned()],
+        Some(host) => vec![format!("{host}:{port}")],
+        None => addresses().iter().map(|address| format!("{address}:{port}")).collect(),
+    };
+    let Some(first) = hosts.first() else {
+        return Err("this machine has no network address; name one with --host".into());
+    };
+    let link = |host: &str| format!("https://{host}/#pair={}", text(&reply["code"]));
+    let code = qrcode::QrCode::new(link(first)).map_err(|e| format!("QR code: {e}"))?;
+    let picture = code
+        .render::<qrcode::render::unicode::Dense1x2>()
+        .dark_color(qrcode::render::unicode::Dense1x2::Light)
+        .light_color(qrcode::render::unicode::Dense1x2::Dark)
+        .build();
+    let mut out =
+        format!("{picture}\n\nScan the code, or open on the device:\n  {}\n", link(first));
+    for other in &hosts[1..] {
+        out.push_str(&format!("  {}   (other address)\n", link(other)));
+    }
+    out.push_str(&format!(
+        "\nThe device becomes '{}' with scopes {}. The link works once, for {} minutes.\n\
+         The browser will warn about the certificate (it is this machine's own);\n\
+         before accepting, compare its SHA-256 fingerprint with:\n  {}\n",
+        text(&reply["label"]),
+        reply["scopes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(","),
+        reply["valid_s"].as_u64().unwrap_or(0) / 60,
+        text(&reply["tls_fingerprint_sha256"]),
+    ));
+    Ok(out)
+}
+
+/// This machine's IPv4 addresses on interfaces that are up, without loopback.
+fn addresses() -> Vec<std::net::Ipv4Addr> {
+    let mut found = Vec::new();
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills `list` with a linked list that stays valid
+    // until freeifaddrs; each entry is read only while the list is alive.
+    unsafe {
+        if libc::getifaddrs(&mut list) != 0 {
+            return found;
+        }
+        let mut entry = list;
+        while !entry.is_null() {
+            let interface = &*entry;
+            entry = interface.ifa_next;
+            let up = interface.ifa_flags & libc::IFF_UP as libc::c_uint != 0;
+            let loopback = interface.ifa_flags & libc::IFF_LOOPBACK as libc::c_uint != 0;
+            if !up || loopback || interface.ifa_addr.is_null() {
+                continue;
+            }
+            if i32::from((*interface.ifa_addr).sa_family) == libc::AF_INET {
+                let address = &*(interface.ifa_addr as *const libc::sockaddr_in);
+                found.push(std::net::Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr)));
+            }
+        }
+        libc::freeifaddrs(list);
+    }
+    found
 }
 
 /// A value used as one URL path segment: only characters that need no

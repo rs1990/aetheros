@@ -14,6 +14,10 @@ commands:
   model      ls | use <alias> <model>... | config <file>
   events     recent events (--after SEQ, --limit N)
   token      create <label> | ls | revoke <label>
+  pair       pair a phone or browser with this machine (shows a QR code)
+  store      put | get | ls | search | rm | status
+  service    install <manifest> | ls | ask <name> <task> | rm <name>
+  peer       add | ls | tools <name> | call | rm <name>
   net        network addresses
   sh         rescue shell (exit to return)
   reboot     restart the machine
@@ -48,7 +52,8 @@ fn main() {
             other => {
                 let words: Vec<&str> = other.split_ascii_whitespace().collect();
                 match words[0] {
-                    "agent" | "model" | "events" | "token" => run(CLIENT, &words),
+                    "agent" | "model" | "events" | "token" | "pair" | "store" | "service"
+                    | "peer" => run(CLIENT, &words),
                     _ => println!("unknown command '{other}' (type 'help')"),
                 }
             }

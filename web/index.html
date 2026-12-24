@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#11161c">
+<title>AetherOS</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>AetherOS</h1>
+  <span id="host"></span>
+  <span id="link" title="Live connection to the machine">offline</span>
+</header>
+
+<main>
+  <section id="view-pair" hidden>
+    <h2>Pair this device</h2>
+    <p>On the machine, run <code>aether pair</code> and scan the code it shows. Or paste a
+       token created there with <code>aether token create</code>.</p>
+    <form id="pair-form">
+      <label for="pair-token">Token</label>
+      <input id="pair-token" type="password" autocomplete="off" spellcheck="false" required>
+      <button>Connect</button>
+    </form>
+    <p id="pair-error" class="error" role="alert"></p>
+  </section>
+
+  <section id="view-chat" hidden>
+    <div id="chat-log" class="log" aria-live="polite"></div>
+    <form id="chat-form">
+      <label for="chat-target" class="quiet">To</label>
+      <select id="chat-target"></select>
+      <button type="button" id="chat-clear" class="plain">Clear</button>
+      <textarea id="chat-input" rows="2" placeholder="Message" required></textarea>
+      <button id="chat-send">Send</button>
+    </form>
+  </section>
+
+  <section id="view-agents" hidden>
+    <h2>Services</h2>
+    <ul id="service-list" class="rows"></ul>
+    <h2>Agents</h2>
+    <ul id="agent-list" class="rows"></ul>
+    <details id="run-agent">
+      <summary>Run an agent</summary>
+      <form id="run-form">
+        <label for="run-manifest">Manifest</label>
+        <textarea id="run-manifest" rows="7" spellcheck="false" required>name = "hello"
+exec = ["/bin/sh", "-c", "echo hello from AetherOS"]</textarea>
+        <button>Run</button>
+        <p id="run-result" role="status"></p>
+      </form>
+    </details>
+  </section>
+
+  <section id="view-store" hidden>
+    <form id="search-form">
+      <input id="search-query" type="search" placeholder="Search the store by meaning" required>
+      <button>Search</button>
+    </form>
+    <p id="search-note" role="status"></p>
+    <ul id="search-results" class="rows"></ul>
+    <h2>Namespaces</h2>
+    <ul id="namespace-list" class="rows"></ul>
+  </section>
+
+  <section id="view-system" hidden>
+    <h2>Status</h2>
+    <dl id="status"></dl>
+    <h2>Models</h2>
+    <ul id="alias-list" class="rows"></ul>
+    <h2>Events</h2>
+    <ul id="event-list" class="rows events"></ul>
+    <p><button type="button" id="sign-out" class="plain">Forget this device's token</button></p>
+  </section>
+</main>
+
+<nav id="tabs" hidden>
+  <button data-view="chat">Chat</button>
+  <button data-view="agents">Agents</button>
+  <button data-view="store">Store</button>
+  <button data-view="system">System</button>
+</nav>
+
+<dialog id="viewer">
+  <h2 id="viewer-title"></h2>
+  <pre id="viewer-text"></pre>
+  <form method="dialog"><button>Close</button></form>
+</dialog>
+</body>
+</html>

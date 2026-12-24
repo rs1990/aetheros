@@ -79,6 +79,7 @@ use crate::gateway::Gateway;
 use crate::infer::registry::Registry;
 use crate::infer::{Caller, Inference, MAX_REQUEST_BYTES};
 use crate::manifest::Manifest;
+use crate::pairing::{Grant, Pairing, Refused};
 use crate::peers::{PeerSpec, Peers};
 use crate::services::{Origin, ServiceError, Services};
 use crate::store::{Store, MAX_ENTRY_BYTES};
@@ -98,6 +99,9 @@ pub struct App {
     pub services: Arc<Services>,
     pub peers: Arc<Peers>,
     pub auth: Arc<Auth>,
+    pub pairing: Arc<Pairing>,
+    /// The port of the network listener, for pairing links.
+    pub port: u16,
     pub started: Instant,
     pub tls_fingerprint: Arc<str>,
 }
@@ -134,6 +138,7 @@ pub fn local_router(app: App) -> Router {
     common_routes()
         .route("/v1/tokens", get(list_tokens).post(create_token))
         .route("/v1/tokens/{label}", delete(revoke_token))
+        .route("/v1/pair/start", post(start_pairing))
         .route("/v1/services", post(install_service))
         .route("/v1/peers/{name}", put(set_peer).delete(remove_peer))
         .route("/v1/peers/{name}/call", post(call_peer))
@@ -145,10 +150,14 @@ pub fn local_router(app: App) -> Router {
 }
 
 /// Routes for the network listener: a valid bearer token on every request,
-/// and no token management.
+/// and no token management. Without a token there is only the web app
+/// (static files, which hold nothing about this machine) and the exchange
+/// of a one-time pairing code.
 pub fn remote_router(app: App) -> Router {
     common_routes()
         .layer(middleware::from_fn_with_state(app.clone(), require_token))
+        .route("/v1/pair", post(pair).layer(DefaultBodyLimit::max(1024)))
+        .merge(crate::webapp::routes())
         .with_state(app)
 }
 
@@ -272,8 +281,14 @@ fn own_rss_kb() -> u64 {
         .unwrap_or(0)
 }
 
-async fn status(State(app): State<App>) -> Json<Value> {
-    Json(status_json(&app))
+async fn status(State(app): State<App>, peer: Option<Extension<Peer>>) -> Json<Value> {
+    let mut status = status_json(&app);
+    // Over the network: whose token this is and what it allows, so that a
+    // client can offer only what it may do.
+    if let Some(Extension(peer)) = peer {
+        status["token"] = json!({ "label": peer.label, "scopes": peer.scopes });
+    }
+    Json(status)
 }
 
 fn status_json(app: &App) -> Value {
@@ -798,6 +813,79 @@ async fn create_token(State(app): State<App>, Json(body): Json<NewToken>) -> Res
                 .into_response()
         }
         Err(e) => error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct NewPairing {
+    label: Option<String>,
+    scopes: Option<Vec<String>>,
+}
+
+/// Begin pairing a device: the reply carries the one-time code the device
+/// exchanges for its token.
+async fn start_pairing(State(app): State<App>, Json(body): Json<NewPairing>) -> Response {
+    let label = match body.label {
+        Some(label) => label,
+        None => {
+            let mut random = [0u8; 3];
+            if let Err(e) = getrandom::getrandom(&mut random) {
+                return error(StatusCode::INTERNAL_SERVER_ERROR, format!("random source: {e}"));
+            }
+            format!("device-{:02x}{:02x}{:02x}", random[0], random[1], random[2])
+        }
+    };
+    let scopes = body.scopes.unwrap_or_else(|| vec!["admin".to_owned()]);
+    if let Err(e) = app.auth.check_new(&label, &scopes) {
+        return error(StatusCode::BAD_REQUEST, e);
+    }
+    let grant = Grant { label: label.clone(), scopes: scopes.clone() };
+    match app.pairing.start(grant) {
+        Ok(code) => {
+            app.bus.emit("pair.started", None, json!({ "label": label, "scopes": scopes }));
+            Json(json!({
+                "code": code,
+                "label": label,
+                "scopes": scopes,
+                "valid_s": crate::pairing::VALID_FOR.as_secs(),
+                "port": app.port,
+                "tls_fingerprint_sha256": &*app.tls_fingerprint,
+            }))
+            .into_response()
+        }
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct PairBody {
+    code: String,
+}
+
+/// Exchange a pairing code for a token. The only request that changes
+/// anything without a token; the code is its credential.
+async fn pair(State(app): State<App>, Json(body): Json<PairBody>) -> Response {
+    let grant = match app.pairing.redeem(&body.code) {
+        Ok(grant) => grant,
+        Err(refused) => {
+            let reason = match refused {
+                Refused::NotInProgress => "no pairing in progress",
+                Refused::WrongCode => "wrong pairing code",
+            };
+            report_denied(&app, None, "POST /v1/pair", reason);
+            return error(StatusCode::FORBIDDEN, "that pairing code is not valid");
+        }
+    };
+    match app.auth.create(&grant.label, &grant.scopes, 0) {
+        Ok(token) => {
+            app.bus.emit(
+                "pair.completed",
+                None,
+                json!({ "label": grant.label, "scopes": grant.scopes }),
+            );
+            Json(json!({ "label": grant.label, "token": token })).into_response()
+        }
+        Err(e) => error(StatusCode::CONFLICT, e),
     }
 }
 

@@ -17,6 +17,7 @@ mod events;
 mod gateway;
 mod infer;
 mod manifest;
+mod pairing;
 mod peers;
 mod proxy;
 mod services;
@@ -36,6 +37,7 @@ mod storefs;
 #[cfg(not(target_os = "linux"))]
 #[path = "agents_unsupported.rs"]
 mod agents;
+mod webapp;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -175,6 +177,8 @@ async fn serve() -> Result<(), String> {
         agents: agents.clone(),
         bus: bus.clone(),
         auth,
+        pairing: Arc::default(),
+        port: listen.rsplit(':').next().and_then(|port| port.parse().ok()).unwrap_or(0),
         started: Instant::now(),
         tls_fingerprint: fingerprint.into(),
     };

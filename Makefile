@@ -26,7 +26,7 @@ BINS  := aether-init aesh aether aetherd aether-agent
 # aetherd's TLS library contains C and assembly; zig cross-compiles it.
 PKGS  := -p aether-init -p aether-cli -p aetherd -p aether-agent
 
-.PHONY: bins image run test test-unit test-boot test-agents test-infer test-local test-store test-interop clean
+.PHONY: bins image run test test-unit test-boot test-agents test-infer test-local test-store test-interop test-web clean
 
 bins:
 	cargo zigbuild --release --locked --target $(TRIPLE) $(PKGS)
@@ -67,7 +67,11 @@ test-store:
 test-interop:
 	python3 tests/interop.py $(ARCH) $(IMAGE)
 
-test: test-unit test-boot test-agents test-infer test-local test-store test-interop
+# Needs Playwright with Chromium on this host.
+test-web:
+	python3 tests/web.py $(ARCH) $(IMAGE)
+
+test: test-unit test-boot test-agents test-infer test-local test-store test-interop test-web
 
 clean:
 	cargo clean

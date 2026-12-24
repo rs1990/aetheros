@@ -153,8 +153,9 @@ def main():
 
         # First request: loads the model, then answers.
         began = time.monotonic()
+        # Temperature 0: at the default the model sometimes spends all 32 tokens on a preamble.
         code, reply = chat({"messages": [{"role": "user", "content": "What is the capital of France?"}],
-                            "max_tokens": 32})
+                            "max_tokens": 32, "temperature": 0})
         first_s = time.monotonic() - began
         assert code == 200, reply
         answer = reply["choices"][0]["message"]["content"]

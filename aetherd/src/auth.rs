@@ -133,13 +133,8 @@ impl Auth {
         )
     }
 
-    /// Create a token. The returned value is shown once and never stored.
-    pub fn create(
-        &self,
-        label: &str,
-        scopes: &[String],
-        rate_per_min: u32,
-    ) -> Result<String, String> {
+    /// Whether a token with this label and these scopes could be created now.
+    pub fn check_new(&self, label: &str, scopes: &[String]) -> Result<(), String> {
         let label_ok = (1..=64).contains(&label.len())
             && label.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
         if !label_ok {
@@ -151,6 +146,20 @@ impl Auth {
         if let Some(unknown) = scopes.iter().find(|s| !SCOPES.contains(&s.as_str())) {
             return Err(format!("unknown scope '{unknown}'; scopes are: {}", SCOPES.join(", ")));
         }
+        if self.tokens().iter().any(|t| t.label == label) {
+            return Err(format!("a token labelled '{label}' already exists"));
+        }
+        Ok(())
+    }
+
+    /// Create a token. The returned value is shown once and never stored.
+    pub fn create(
+        &self,
+        label: &str,
+        scopes: &[String],
+        rate_per_min: u32,
+    ) -> Result<String, String> {
+        self.check_new(label, scopes)?;
         let mut tokens = self.tokens();
         if tokens.iter().any(|t| t.label == label) {
             return Err(format!("a token labelled '{label}' already exists"));

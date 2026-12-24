@@ -156,6 +156,7 @@ is one event on a single ordered stream, kept in memory and appended to
 | `/v1/store`, `/v1/store/...` | The semantic store (see below) |
 | `/v1/services`, `/v1/tasks/{id}` | Services and their tasks (see below) |
 | `POST /mcp`, `/a2a/...` | MCP server and A2A endpoints for other AI systems |
+| `GET /`, `POST /v1/pair` | The web app, and the exchange of a pairing code for a token (no token needed) |
 | `GET /v1/peers`, `GET /v1/peers/{name}/tools` | Other systems registered for agents to use |
 | `GET /v1/events?after=SEQ&limit=N` | Events after a sequence number |
 | `GET /v1/events/stream?after=SEQ` | WebSocket: history, then live events |
@@ -264,6 +265,32 @@ provider loads the new one first and then releases the old one; requests already
 finish on the old model. Both are in memory during the change. A model server that
 crashes is started again by the next request. Unloading under memory pressure (rather
 than after idle time) is not implemented yet.
+
+## Web app: phone and browser
+
+The control plane serves a web app on its HTTPS port: chat with a model or an agent,
+start, watch and stop agents, search the store, switch models, and follow events live. It
+is one page with no dependencies, built into the control plane (about 40 kB), and laid out
+for a phone first.
+
+A device is paired from the machine's console:
+
+```
+aether> pair
+█▀▀▀▀▀█ ▄▀ ▄█ █▀▀▀▀▀█      (a QR code)
+...
+Scan the code, or open on the device:
+  https://192.168.1.20:8443/#pair=5f1c...
+```
+
+The link carries a one-time code. The device exchanges it for a token of its own, which
+stays in that browser; the code works once, for five minutes, and five wrong guesses end
+the pairing. `aether pair tablet agents.read,models` names the device and limits what it
+may do; the app then offers only that. `aether token revoke <label>` unpairs a device.
+
+The certificate is the machine's own, so the browser warns on the first visit: compare the
+fingerprint it shows with the one `aether pair` prints before accepting. Without a token
+the port serves only the app's files and the code exchange.
 
 ## Working with other AI systems
 
@@ -404,7 +431,8 @@ perfectly; some need a query prefix for best results, which is not supported yet
 | `aether-usdf/` | Store building blocks: text chunking and the vector index (plus the earlier in-memory prototype, no longer used by the control plane) |
 | `aether-cluster/` | Gossip membership state machine |
 | `image/` | Image build (Dockerfile, assembly script, root overlay) and QEMU launcher |
-| `tests/` | Boot test; control-plane and sandbox test; inference router test; local model and agent test (real model); semantic store test (real embedding models); interoperation test (MCP, A2A, token scopes) |
+| `web/` | The web app (plain HTML, CSS and JavaScript), built into `aetherd` |
+| `tests/` | Boot test; control-plane and sandbox test; inference router test; local model and agent test (real model); semantic store test (real embedding models); interoperation test (MCP, A2A, token scopes); web app test (headless browser) |
 | `tasks/todo.md` | Milestone checklist |
 
 ## Building and running
@@ -416,7 +444,8 @@ Python 3.
 ```bash
 make image            # build build/arm64/out/aether-arm64.img
 make run              # boot it in QEMU; the serial console is this terminal
-make test             # unit tests, lint, and the six tests that boot the image
+make test             # unit tests, lint, and the seven tests that boot the image
+                      # (the web app test needs Playwright with Chromium)
 
 make image ARCH=amd64 # x86_64 image for UEFI PCs
 ```
@@ -442,7 +471,7 @@ to `/data` between runs.
 | M3 Inference service, model aliases and switching | Done except one check: a real local model serves sandboxed agents end to end; the Anthropic provider is tested against a stand-in only, real-service check pending a key |
 | M4 Persistent semantic store | Done: persistent store with semantic search, embedding-model change without downtime, size limit with eviction, read-only file view, per-agent namespaces. Tested in the VM with real embedding models, including a reboot |
 | M5 Interoperation with other AI systems (MCP, A2A) | Done: tokens with scopes and rate limits; services; MCP server and A2A endpoints; outbound MCP and A2A peers as agent tools. Tested in the VM against stand-in external systems on the host, not yet against third-party MCP or A2A implementations |
-| M6 SSH, phone web app, voice and image | Planned |
+| M6 Interaction: phone, shell, voice | In progress: web app with QR pairing done and tested in a headless browser. Not yet: natural language in the console shell, SSH, voice, image input, a test on a real phone |
 | M7 Dashboard: performance, evals, live agent view | Planned |
 | M8 Distributed operation | Planned |
 | M9 Real hardware, GPU, hardening | Planned |

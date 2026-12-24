@@ -183,12 +183,30 @@ Not done, by choice or for later:
 - [ ] Rate limits count requests, not model tokens
 
 ## M6. Interaction
-- [ ] QR pairing for the phone (URL, TLS certificate fingerprint, one-time token)
-- [ ] `aesh` natural language via operator agent
+- [x] QR pairing: `aether pair` shows a one-time code (QR, URL, certificate fingerprint);
+      the device exchanges it once for its own token
+- [x] Web app shell served by the control plane (phone and desktop, no build step):
+      chat with a model or a service, agents and logs, store search, status, model picker,
+      live events; offers only what the token's scopes allow
+- [x] Headless browser test of the web app against the VM (`make test-web`)
+- [ ] `aesh` natural language via an operator agent that can only call the control-plane
+      API, with confirmation for anything destructive
 - [ ] SSH (key-only)
-- [ ] Web app shell (phone and desktop): chat, agents, logs, store, status, model picker
-- [ ] Voice (whisper.cpp, piper), image input
-- [ ] Done: phone flow + headless browser test
+- [ ] Voice (whisper.cpp in, piper out), image input
+- [ ] Done: phone flow (pair by QR, start and stop an agent, spoken question, photo) and
+      the same in the headless browser test
+
+Measured (arm64 VM, 2026-12-24): pairing link to live page 248 ms; a task from the page
+113 ms; control plane 6.6 MB resident after a browser session; web app adds about 80 kB to
+the control-plane binary.
+
+Known limits of part 1:
+- [ ] Not tried on a real phone yet (Chromium at phone size only); Safari untested
+- [ ] The certificate is self-signed: the browser warns once, and "install as app" on iOS
+      needs a trusted certificate
+- [ ] Anyone on the network can end a pairing in progress with five wrong codes (the
+      operator starts it again); they cannot complete it
+- [ ] The chat with a model is kept in the page only; a reload clears it
 
 ## M7. Dashboard: performance, evals, live agent view
 One static web bundle served by aetherd, no external dependencies, no separate metrics stack.
